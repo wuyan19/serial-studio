@@ -52,8 +52,8 @@ impl PortOpener for FakeOpener {
     }
 }
 
-/// 起内存 server，返回 (ws_url, manager) 供测试驱动。
-async fn boot() -> (String, Arc<SerialManager>) {
+/// 起内存 server，返回 (ws_url, manager, state) 供测试驱动。
+async fn boot() -> (String, Arc<SerialManager>, AppState) {
     let event_bus = Arc::new(EventBus::new(64));
     let manager = Arc::new(SerialManager::new(event_bus.clone(), Arc::new(FakeOpener)));
     let (meta_tx, _) = tokio::sync::broadcast::channel(16);
@@ -76,7 +76,7 @@ async fn boot() -> (String, Arc<SerialManager>) {
         script_bus: Arc::new(script_tx),
         enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-        closers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         devices,
         ssh: Arc::new(ss_server::ssh::SshManager::empty()),
@@ -92,13 +92,13 @@ async fn boot() -> (String, Arc<SerialManager>) {
         )),
         instance_id: "inst-ws-session".into(),
     };
-    let app = create_router(state);
+    let app = create_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("ws://{}/ws", addr), manager)
+    (format!("ws://{}/ws", addr), manager, state)
 }
 
 /// 读直到出现包含 needle 的文本消息（2s 超时，防卡死）。
@@ -124,7 +124,7 @@ async fn send_text(ws: &mut Ws, json: &str) {
 
 #[tokio::test]
 async fn open_returns_acquired_and_attach_shows_holders() {
-    let (url, _mgr) = boot().await;
+    let (url, _mgr, _state) = boot().await;
 
     // 客户端 A：首开 → acquired(opened=true)
     let mut a = tokio_tungstenite::connect_async(&url).await.unwrap().0;
@@ -166,7 +166,7 @@ async fn open_returns_acquired_and_attach_shows_holders() {
 
 #[tokio::test]
 async fn disconnect_releases_holders_no_leak() {
-    let (url, manager) = boot().await;
+    let (url, manager, _state) = boot().await;
 
     let mut a = tokio_tungstenite::connect_async(&url).await.unwrap().0;
     send_text(
@@ -204,7 +204,7 @@ async fn disconnect_releases_holders_no_leak() {
 
 #[tokio::test]
 async fn last_close_tears_down_port() {
-    let (url, manager) = boot().await;
+    let (url, manager, _state) = boot().await;
 
     let mut a = tokio_tungstenite::connect_async(&url).await.unwrap().0;
     send_text(
@@ -233,7 +233,7 @@ async fn last_close_tears_down_port() {
 async fn version_action_returns_server_version() {
     // 远程/Web 关于页通过此动作取版本。服务端回 CARGO_PKG_VERSION，
     // 与桌面端 Tauri getVersion() 共用 workspace 版本号（当前同为 0.1.0）。
-    let (url, _mgr) = boot().await;
+    let (url, _mgr, _state) = boot().await;
     let mut a = tokio_tungstenite::connect_async(&url).await.unwrap().0;
     send_text(&mut a, r#"{"action":"version"}"#).await;
     let resp = recv_until(&mut a, "\"type\":\"version\"").await;
@@ -247,7 +247,7 @@ async fn version_action_returns_server_version() {
 /// 学习路径不受闸门影响(device_cascade::learned_id_adopts_placeholder 锁定)。
 #[tokio::test]
 async fn version_echoes_instance_id_only_when_requested() {
-    let (url, _mgr) = boot().await;
+    let (url, _mgr, _state) = boot().await;
     let mut a = tokio_tungstenite::connect_async(&url).await.unwrap().0;
 
     // 浏览器形态(无 id):应答不得含 instance_id 字段
@@ -271,7 +271,7 @@ async fn version_echoes_instance_id_only_when_requested() {
 /// (老客户端写法,规范化剥除后指向同一条目);acquired 回显 map 键(裸名)。
 #[tokio::test]
 async fn composite_port_key_wire_format() {
-    let (url, manager) = boot().await;
+    let (url, manager, _state) = boot().await;
     let mut a = tokio_tungstenite::connect_async(&url).await.unwrap().0;
 
     // ① 裸名首开
@@ -388,7 +388,7 @@ async fn open_by_alias_resolves_via_injected_resolver() {
         script_bus: Arc::new(script_tx),
         enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-        closers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         addresses,
         devices,
@@ -428,7 +428,7 @@ async fn open_by_alias_resolves_via_injected_resolver() {
 
 #[tokio::test]
 async fn port_groups_sync_across_clients_with_correlated_errors() {
-    let (url, manager) = boot().await;
+    let (url, manager, _state) = boot().await;
     let mut a = tokio_tungstenite::connect_async(&url).await.unwrap().0;
     let mut b = tokio_tungstenite::connect_async(&url).await.unwrap().0;
     // Initial lists establish that both subscriptions are installed before the update.
@@ -467,4 +467,63 @@ async fn port_groups_sync_across_clients_with_correlated_errors() {
     assert_eq!(read["request_id"], "get-4");
     assert_eq!(read["snapshot"], updated["snapshot"]);
     assert_eq!(manager.holder_count("remote::COM3").await, None);
+}
+
+/// 踢人语义回归:force_close 对被踢会话点对点下发 Kicked 消息(必送达,不经广播)、
+/// **连接保留**(旧实现直接断连 → 客户端重连重放把端口抢回,踢人形同虚设)、
+/// 被踢方**主动重新 open 允许**(踢只断"自动重占",不设拒绝窗口)。
+#[tokio::test]
+async fn force_close_kicks_with_message_keeps_connection_and_allows_reopen() {
+    let (url, manager, state) = boot().await;
+
+    // 客户端 A(远程占有着)首开 COM7
+    let mut a = tokio_tungstenite::connect_async(&url).await.unwrap().0;
+    send_text(
+        &mut a,
+        r#"{"action":"open","port":"COM7","config":{"baud_rate":115200}}"#,
+    )
+    .await;
+    let _ = recv_until(&mut a, "\"type\":\"acquired\"").await;
+
+    // 机主强制关闭:本地无窗口持有,keep 为空
+    let kicked = ss_server::force_close(&state, "COM7", &std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(kicked.len(), 1, "应踢掉 1 个远程持有者");
+
+    // A 收到 Kicked 消息(端口键与事件同口径)
+    let msg = recv_until(&mut a, "\"type\":\"kicked\"").await;
+    assert!(msg.contains("\"port\":\"COM7\""), "Kicked 应带端口键: {}", msg);
+
+    // 连接保留:A 仍可正常 list(旧实现此处已被断连)
+    send_text(&mut a, r#"{"action":"list"}"#).await;
+    let _ = recv_until(&mut a, "\"type\":\"ports\"").await;
+
+    // 端口已回收(全远程被踢 → 拆毁)
+    let mut gone = false;
+    for _ in 0..40 {
+        if manager.holder_count("COM7").await.is_none() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(gone, "踢出后端口应拆毁（holder_count → None）");
+
+    // 主动重开允许(用户语义:踢只断自动重占)
+    send_text(
+        &mut a,
+        r#"{"action":"open","port":"COM7","config":{"baud_rate":115200}}"#,
+    )
+    .await;
+    let reopened = recv_until(&mut a, "\"type\":\"acquired\"").await;
+    assert!(
+        reopened.contains("\"opened\":true"),
+        "被踢方主动重开应成功: {}",
+        reopened
+    );
+
+    // 清理:close(末位 teardown 退出读线程)
+    send_text(&mut a, r#"{"action":"close","port":"COM7"}"#).await;
+    let _ = recv_until(&mut a, "\"type\":\"ok\"").await;
 }

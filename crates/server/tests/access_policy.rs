@@ -119,7 +119,7 @@ impl Fixture {
             script_bus: Arc::new(scripts),
             enable_scripting: Default::default(),
             script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-            closers: Default::default(),
+            kickers: Default::default(),
             script_runs: Default::default(),
             devices,
             ssh,

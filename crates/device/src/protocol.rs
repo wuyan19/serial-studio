@@ -46,6 +46,12 @@ pub enum ServerMsg {
     Disconnected {
         port: String,
     },
+    /// 端口被服务端强制关闭(踢):本侧应清除该端口的占用状态且**不得自动重开**——
+    /// 连接本身保留(踢的是端口占用,不是连接;断连会触发客户端重连重放,踢人失效)。
+    /// 主动重开允许,由用户决定。区别于 Closed:那是末位自然关闭,重连重放语义不变。
+    Kicked {
+        port: String,
+    },
     /// open 的直接回复:opened=true 首开,false 附加(config 为实际配置,holders 为当前持有数)。
     /// `resolved` = 服务端实际打开的 map 键(别名解析后)。缺省 = 旧版服务端
     /// (无别名解析,port 即真名)——设备客户端据此以真名登记 IO,

@@ -96,10 +96,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     // 输出 channel：所有要发给 client 的消息汇到这里统一发送（避免 select 中 &mut 冲突）
     let (out_tx, mut out_rx) = mpsc::channel::<OutFrame>(64);
 
-    // 直连关闭信号:被本地 force_close 踢出时,经 AppState.closers 点对点触发断开
-    // (不靠 EventBus 广播——广播 Lagged 会丢,踢人须必送达)
-    let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
-    state.closers.lock().unwrap().insert(session, close_tx);
+    // 踢出通知:被本地 force_close 时,经 AppState.kickers 点对点下发 Kicked 消息
+    // (不靠 EventBus 广播——广播 Lagged 会丢,踢人须必送达)。mpsc 而非 oneshot:
+    // 同一连接生命周期内可能被踢多个端口,信道须可重复触发。
+    let (kick_tx, mut kicked_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    state.kickers.lock().unwrap().insert(session, kick_tx);
 
     // 订阅原始事件流（A/B：暂时跳过合批层测延迟；MCP 不走此路，不受影响）
     let mut event_rx = state.event_bus.subscribe();
@@ -294,14 +295,23 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
                     break;
                 }
             }
-            _ = &mut close_rx => {
-                // 被本地 force_close 点对点触发断开(发 Close frame + 超时防自阻)
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    ws_tx.send(Message::Close(None)),
-                )
-                .await;
-                break;
+            Some(port) = kicked_rx.recv() => {
+                // 被本地 force_close 点对点下发 Kicked(直发 ws_tx + 超时防自阻)。
+                // 不 break:踢的是端口占用而非连接——断连会触发客户端重连重放把端口
+                // 抢回,踢人失效;连接保留,由客户端清本地占用且不自动重开。
+                let OutFrame::Text(text) = to_json(ServerMsg::Kicked { port }) else {
+                    unreachable!("to_json 恒返回 Text")
+                };
+                if !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        ws_tx.send(Message::Text(text)),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    break; // 发不出去 = 连接已死,走正常清理
+                }
             }
         }
     }
@@ -314,7 +324,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     meta_task.abort();
     script_task.abort();
     device_task.abort();
-    state.closers.lock().unwrap().remove(&session);
+    state.kickers.lock().unwrap().remove(&session);
     crate::ssh::files::release_owner(&state.ssh, &format!("ws:{session:?}")).await;
     // 本 session 启动的脚本跟着停(防 orphan:客户端断连后脚本继续占并发槽,无超时后变无界)
     let orphan_aborts: Vec<Arc<AtomicBool>> = state

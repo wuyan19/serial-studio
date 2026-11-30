@@ -1060,6 +1060,15 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
         if (sessionRef.current.openPorts.includes(pid) && !openingPortsRef.current.has(pid)) prunePort(pid);
         t.list();
       }),
+      // 被服务端强制关闭(踢):连接保留,清 tab 并明示原因。tab 删除即移出 openPorts,
+      // 此后任何重连重放都不含它(踢人不被自愈机制抢回);主动重开 = 侧栏重新点击。
+      // 与广播 Closed 的到达次序无关——两侧 prune 幂等,toast 只由这里发。
+      t.onKicked((port) => {
+        const pid = wireToPid(devId, port);
+        prunePort(pid);
+        pushToast(false, `${displayPortName(pid)} 已被服务端强制关闭`);
+        t.list();
+      }),
       t.onPortDisconnected((port) => {
         // 设备物理断开:保留 tab(scrollback 可继续看),仅标"已断开"待手动重连。
         // 不动 openPorts/terminalsRef/groups——重连后 onData 自动接回同一 term。
@@ -1420,7 +1429,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     setConfirmState({
       title: "强制关闭端口",
       icon: <IconPower />,
-      message: `强制关闭 ${displayPortName(pid)}？将断开所有远程客户端并关闭该端口。`,
+      message: `强制关闭 ${displayPortName(pid)}？将踢出远程持有者并关闭端口，对方不会再自动占用（可手动重开）。`,
       confirmText: "强制关闭",
       tone: "danger",
       onConfirm: async () => {

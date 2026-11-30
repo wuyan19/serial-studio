@@ -495,7 +495,7 @@ impl SerialManager {
                 .get_mut(port)
                 .ok_or_else(|| SerialError::NotOpen(port.to_string()))?;
             let before = handle.holders.len();
-            // 收集被踢的 session(retain 前非 keep 的),用于发 Kicked 通知 WS 断开连接
+            // 收集被踢的 session(retain 前非 keep 的),返回给调用方逐个下发 Kicked 通知
             let kicked: Vec<SessionId> = handle
                 .holders
                 .iter()

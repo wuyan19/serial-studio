@@ -31,7 +31,7 @@ use ss_server::ssh::files::{execute, release_owner, FileOperation, FileResult};
             script_bus: Arc::new(scripts),
             enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-            closers: Default::default(),
+            kickers: Default::default(),
             script_runs: Default::default(),
             addresses: Arc::new(ss_server::address::AddressResolver::new(
                 devices.clone(),

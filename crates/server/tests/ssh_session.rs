@@ -496,7 +496,7 @@ async fn boot_ws() -> (String, Arc<SshManager>) {
         script_bus: Arc::new(script_tx),
         enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-        closers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         addresses: Arc::new(ss_server::address::AddressResolver::new(
             Arc::clone(&devices),
@@ -663,7 +663,7 @@ async fn instance_rows_visible_in_list() {
         script_bus: Arc::new(tokio::sync::broadcast::channel(16).0),
         enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-        closers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         addresses: Arc::new(ss_server::address::AddressResolver::new(
             devices.clone(),

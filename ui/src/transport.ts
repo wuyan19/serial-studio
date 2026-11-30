@@ -61,6 +61,9 @@ export interface Transport {
   onPortClosed(cb: (port: string) => void): () => void;
   /** 设备意外断开(USB 拔出):前端保留 tab 可重连(区别于 onPortClosed 的删 tab)。 */
   onPortDisconnected(cb: (port: string) => void): () => void;
+  /** 端口被服务端强制关闭(踢):连接保留,清占用且不自动重开(主动重开允许)。
+   *  仅远程 transport 会收到——本地窗口属 keep 集合,永不被踢。 */
+  onKicked(cb: (port: string) => void): () => void;
   /** 远程设备在线状态快照变化(设备上下线/增删)。本地:后端 devices-changed 事件;远程:透传远端 ss 的 devices 消息。 */
   onDevices(cb: TransportEventsMap["devices"]): () => void;
   /** 主动拉一次设备在线快照(订阅 onDevices 后调用)。事件是增量推送,窗口加载/
@@ -138,6 +141,7 @@ export interface TransportEventsMap {
   opened: (port: string) => void;
   closed: (port: string) => void;
   disconnected: (port: string) => void;
+  kicked: (port: string) => void;
   devices: (devices: { id: string; online: boolean; host?: string; port?: number }[]) => void;
   holders: (port: string, holders: number) => void;
   metaChanged: () => void;
@@ -164,6 +168,7 @@ abstract class TransportEventBase {
     opened: new Set(),
     closed: new Set(),
     disconnected: new Set(),
+    kicked: new Set(),
     holders: new Set(),
     metaChanged: new Set(),
     scriptsChanged: new Set(),
@@ -197,6 +202,10 @@ abstract class TransportEventBase {
   onPortDisconnected(cb: TransportEventsMap["disconnected"]) {
     this.handlers.disconnected.add(cb);
     return () => { this.handlers.disconnected.delete(cb); };
+  }
+  onKicked(cb: TransportEventsMap["kicked"]) {
+    this.handlers.kicked.add(cb);
+    return () => { this.handlers.kicked.delete(cb); };
   }
   onDevices(cb: TransportEventsMap["devices"]) {
     this.handlers.devices.add(cb);
@@ -381,6 +390,9 @@ export class RemoteTransport extends TransportEventBase implements Transport {
           break;
         case "disconnected":
           this.handlers.disconnected.forEach((cb) => cb(msg.port));
+          break;
+        case "kicked":
+          this.handlers.kicked.forEach((cb) => cb(msg.port));
           break;
         case "acquired": {
           // 按 port 路由：并发 open（重连后重放）各取各的回复，不再串台

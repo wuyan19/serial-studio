@@ -95,9 +95,13 @@ pub struct AppState {
     pub enable_scripting: Arc<std::sync::atomic::AtomicBool>,
     /// 脚本并发上限信号量:远程 DoS 防护,限制同时执行的脚本数。
     pub script_semaphore: Arc<tokio::sync::Semaphore>,
-    /// WS 连接的关闭信号:session → oneshot sender。force_close 经此点对点断开被踢的连接
-    /// (不靠 EventBus 广播——广播 Lagged 会丢,踢人须必送达)。
-    pub closers: Arc<std::sync::Mutex<HashMap<SessionId, tokio::sync::oneshot::Sender<()>>>>,
+    /// WS 连接的踢出通知:session → mpsc sender(载荷 = 端口 canonical 键)。force_close 经此
+    /// 点对点下发 Kicked 消息(不靠 EventBus 广播——广播 Lagged 会丢,踢人须必送达)。
+    /// 只通知、不断连:断连会触发客户端重连重放把端口抢回,踢人失效;mpsc 让同一连接
+    /// 生命周期内可被多次踢(不同端口)。
+    pub kickers: Arc<
+        std::sync::Mutex<HashMap<SessionId, tokio::sync::mpsc::UnboundedSender<String>>>,
+    >,
     /// 运行中脚本的停止信号:run_id → abort flag。StopScript 时 set flag,脚本 sleep 分段轮询
     /// 命中即抛 JS 异常退出(见 ss_core::script)。脚本结束自动移除。
     pub script_runs: Arc<std::sync::Mutex<HashMap<String, ScriptRun>>>,
@@ -163,7 +167,7 @@ pub fn create_state() -> AppState {
         script_bus: Arc::new(script_tx),
         enable_scripting,
         script_semaphore: Arc::new(tokio::sync::Semaphore::new(SCRIPT_MAX_CONCURRENCY)),
-        closers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        kickers: Arc::new(std::sync::Mutex::new(HashMap::new())),
         script_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
         devices,
         ssh,
@@ -344,6 +348,28 @@ fn apply_local_override(views: &mut [PortView], snap: &HashMap<String, ss_core::
             v.info.disconnected = info.disconnected;
         }
     }
+}
+
+/// 强制关闭端口：踢掉 keep(本地会话集)之外的持有者，并经 kickers 点对点向每个被踢
+/// 会话下发 Kicked 通知（canonical 端口键）。顺序必须先移除持有者、后发通知——先发
+/// 通知的话被踢方可在清理前继续读写。只通知不断连：断连会触发客户端重连重放把端口
+/// 抢回，踢人失效。Tauri 命令与测试共用此入口，杜绝两处逻辑漂移。
+pub async fn force_close(
+    state: &AppState,
+    port: &str,
+    keep: &std::collections::HashSet<ss_core::SessionId>,
+) -> Result<Vec<ss_core::SessionId>, ss_core::SerialError> {
+    let kicked = state.manager.force_close_others(port, keep).await?;
+    if !kicked.is_empty() {
+        let key = state.manager.canon_key(port);
+        let kickers = state.kickers.lock().unwrap();
+        for session in &kicked {
+            if let Some(tx) = kickers.get(session) {
+                let _ = tx.send(key.clone());
+            }
+        }
+    }
+    Ok(kicked)
 }
 
 /// 设置端口别名并广播元数据变更：写 ports.json 后向 meta_bus 发一次通知，

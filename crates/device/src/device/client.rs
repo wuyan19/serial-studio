@@ -833,6 +833,26 @@ impl DeviceClient {
                 }
                 let _ = self.inner.cmd_tx.send(DeviceCommand::RefreshList);
             }
+            // 端口被远端强制关闭(踢):同 Disconnected 注入断开错误(占有权保留,红 tab
+            // 手动重连)——区别在语义文案。连接不动:设备连接未断,无上下线沿,前端
+            // 重放不触发,踢人才有效(重放会把端口抢回)。主动重开走既有 reopen 路径。
+            ServerMsg::Kicked { port } => {
+                let wire = normalize_wire(&port);
+                let io = {
+                    let ports = self.inner.ports.lock().unwrap();
+                    ports
+                        .iter()
+                        .find(|(n, _)| n == &wire)
+                        .and_then(|(_, w)| w.upgrade())
+                };
+                if let Some(io) = io {
+                    io.close_with_error(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("端口已被服务端强制关闭: {wire}"),
+                    ));
+                }
+                let _ = self.inner.cmd_tx.send(DeviceCommand::RefreshList);
+            }
             // 远端事件(端口状态/元数据变更)→ 重拉列表:**不直接扇出本地 meta_bus**
             // (自连时同样形成回授环)。重拉结果经 Ports 分支 diff,真变了才通知。
             ServerMsg::Opened { .. }

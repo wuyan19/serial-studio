@@ -491,6 +491,7 @@ async fn close_port_stream(
 }
 
 /// 强制关闭:只踢远程持有者(线上),保留本地窗口的持有。仅本地 UI 提供(不暴露给 WS)。
+/// 踢出通知(Kicked 消息,连接保留)由 ss_server::force_close 统一下发。
 #[tauri::command]
 async fn force_close_port(
     sessions: tauri::State<'_, SessionRegistry>,
@@ -498,18 +499,9 @@ async fn force_close_port(
     port: String,
 ) -> Result<(), String> {
     let local = sessions.all();
-    let kicked = state
-        .manager
-        .force_close_others(&port, &local)
+    ss_server::force_close(&state, &port, &local)
         .await
         .map_err(|e| e.to_string())?;
-    // 点对点断开被踢的 WS 连接(经 AppState.closers,必送达)
-    let mut closers = state.closers.lock().unwrap();
-    for s in &kicked {
-        if let Some(tx) = closers.remove(s) {
-            let _ = tx.send(());
-        }
-    }
     Ok(())
 }
 

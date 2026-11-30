@@ -75,6 +75,8 @@ struct Instance {
     manager: Arc<SerialManager>,
     devices: Arc<DeviceClientManager>,
     access: Arc<AccessControl>,
+    /// 完整状态(踢人等管理面测试经 force_close 驱动)。
+    state: AppState,
     /// 本实例身份(握手自报;学习断言用)。
     instance_id: &'static str,
 }
@@ -119,7 +121,7 @@ async fn boot_as(echo: bool, inst: &'static str) -> Instance {
         script_bus: Arc::new(script_tx),
         enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-        closers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         addresses: Arc::new(ss_server::address::AddressResolver::new(
             Arc::clone(&devices),
@@ -131,7 +133,7 @@ async fn boot_as(echo: bool, inst: &'static str) -> Instance {
         ssh,
         instance_id: inst.into(),
     };
-    let app = create_router(state);
+    let app = create_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -146,6 +148,7 @@ async fn boot_as(echo: bool, inst: &'static str) -> Instance {
         manager,
         devices,
         access,
+        state,
         instance_id: inst,
     }
 }
@@ -393,6 +396,112 @@ async fn cascade_device_offline_keeps_holders() {
     }
     assert!(marked, "设备断开后端口应标 disconnected");
     assert_eq!(a.manager.holder_count(&key).await, Some(1), "占有权应保留");
+}
+
+/// 踢人端到端(级联形态):B 机主强制关闭 A 占用的端口 → A 的 DeviceClient 收到
+/// Kicked → 本侧复合端口标 disconnected(占有权保留,红 tab 手动重连语义)。设备
+/// 连接**不闪断**(在线状态自始至终无 Offline 沿,重连重放不触发——踢人不被自愈
+/// 机制抢回);主动 reopen 允许(踢只断"自动重占")。
+#[tokio::test]
+async fn cascade_force_close_kicks_without_device_flap() {
+    let b = boot_as(true, "inst-b-kick").await;
+    let a = boot_as(false, "inst-a-kick").await;
+    let key = format!("{}::COM7", b.instance_id);
+
+    a.devices.update_registry(&[ss_core::RemoteDevice {
+        secure_port: None,
+        verify_http: false,
+        id: "dev-b".into(),
+        host: "127.0.0.1".into(),
+        port: b.addr.parse::<std::net::SocketAddr>().unwrap().port(),
+        nickname: None,
+    }]);
+    a.devices.start();
+
+    // 等 open 通路就绪并保持占有(与 offline 测试同款 probe;不 release——probe 即占有着)
+    let probe = SessionId::next();
+    let mut ready = false;
+    for _ in 0..100 {
+        if a.manager
+            .acquire(key.clone(), SerialConfig::default(), probe)
+            .await
+            .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "设备应上线可开远端端口");
+    let a_online = |a: &Instance, id: &str| {
+        a.devices
+            .device_states()
+            .iter()
+            .any(|d| d.id == id && d.online)
+    };
+    assert!(a_online(&a, b.instance_id), "踢前设备应在线");
+    assert_eq!(b.manager.holder_count("COM7").await, Some(1), "B 侧被 A 占用");
+
+    // B 机主强制关闭:keep 为空(B 无本地窗口持有)
+    let kicked = ss_server::force_close(&b.state, "COM7", &std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(kicked.len(), 1, "应踢掉 1 个远程会话(A 的 DeviceClient)");
+
+    // B 侧端口已回收
+    let mut gone = false;
+    for _ in 0..100 {
+        if b.manager.holder_count("COM7").await.is_none() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(gone, "踢出后 B 侧端口应拆毁");
+
+    // A 侧:Kicked → 注入断开错误 → drainer 标 disconnected,占有权保留
+    let mut marked = false;
+    for _ in 0..100 {
+        if a.manager.is_disconnected(&key).await {
+            marked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(marked, "被踢后 A 侧复合端口应标 disconnected(红 tab 语义)");
+    assert_eq!(a.manager.holder_count(&key).await, Some(1), "A 侧占有权保留");
+
+    // 设备连接未闪断:在线状态无沿变化(旧实现杀 WS → Offline/Online 沿 → 重放抢回)
+    assert!(
+        a_online(&a, b.instance_id),
+        "踢出不应断开设备连接(无 Offline 沿,重放不触发)"
+    );
+
+    // 主动 reopen 允许:经仍在线的设备连接重建物理层(Reopen 路径,清 disconnected)
+    let probe2 = SessionId::next();
+    let reopened = a
+        .manager
+        .acquire(key.clone(), SerialConfig::default(), probe2)
+        .await;
+    assert!(reopened.is_ok(), "被踢方主动重开应成功: {:?}", reopened.err());
+    assert!(!a.manager.is_disconnected(&key).await, "重开后应清 disconnected");
+
+    // 清理:两 probe 释放 → 末位拆毁(A 侧 Drop 转发 → B 侧释放)。close 转发是
+    // 异步链——不轮询等 B 侧释放就返回,EchoPort 读线程残活会让 runtime drop 挂死
+    // (与 cascade_open_write_echo 的清理同款)。
+    let _ = a.manager.release(&key, probe2).await;
+    let _ = a.manager.release(&key, probe).await;
+    let mut released = false;
+    for _ in 0..100 {
+        if a.manager.holder_count(&key).await.is_none()
+            && b.manager.holder_count("COM7").await.is_none()
+        {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(released, "A 释放后两侧占有应释放（否则读线程残活）");
 }
 
 /// 便利:经 WS list 消息取合并视图(设备桶合并入口 list_ports_with_meta 的线输出)。
