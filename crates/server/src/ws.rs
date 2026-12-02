@@ -667,6 +667,18 @@ async fn handle_client_msg(
                     }))
                     .await;
             }
+            // close 幂等:端口已不在册(末位释放/被踢拆除后迟到的 close)回 Ok。
+            // 不能回 Error——设备客户端的 fire-and-forget close 不带 req,迟到的
+            // Error 会按端口兜底吃掉同端口在途 open 的 pending 回执,毒化重开。
+            Err(ss_core::SerialError::NotOpen(_)) => {
+                let _ = out_tx
+                    .send(to_json(ServerMsg::Ok {
+                        message: "already closed".into(),
+                        port: Some(port),
+                        req,
+                    }))
+                    .await;
+            }
             Err(e) => {
                 let _ = out_tx
                     .send(to_json(ServerMsg::Error {

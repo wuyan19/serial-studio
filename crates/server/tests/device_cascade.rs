@@ -504,6 +504,50 @@ async fn cascade_force_close_kicks_without_device_flap() {
     assert!(released, "A 释放后两侧占有应释放（否则读线程残活）");
 }
 
+/// close 幂等契约(踢人链路 CI 失败的根因):迟到的 close 打在已不在册端口上必须
+/// 回 Ok 而非 Error——DeviceClient 的 fire-and-forget close 不带 req,迟到的
+/// Error 会按端口兜底吃掉同端口在途 open 的 pending 回执,毒化被踢方的重开
+/// (A 侧物理层 drop 的 Close 与重开 open 竞速,时序差的机器上确定性踩中)。
+#[tokio::test]
+async fn stale_close_replies_ok_not_error() {
+    let b = boot(true).await;
+    let mut ws = tokio_tungstenite::connect_async(b.url()).await.unwrap().0;
+
+    // 开→关:正常链路回 ok "closed"
+    ws.send(Message::Text(r#"{"action":"open","port":"COM7","req":1}"#.into()))
+        .await
+        .unwrap();
+    let acquired = recv_until(&mut ws, "\"type\":\"acquired\"").await;
+    assert!(acquired.contains("\"port\":\"COM7\""), "{acquired}");
+    ws.send(Message::Text(r#"{"action":"close","port":"COM7","req":2}"#.into()))
+        .await
+        .unwrap();
+    let closed = recv_until(&mut ws, "\"type\":\"ok\"").await;
+    assert!(closed.contains("\"message\":\"closed\""), "{closed}");
+
+    // 已不在册再 close:幂等回 ok "already closed",不是 Error(NotOpen)
+    ws.send(Message::Text(r#"{"action":"close","port":"COM7","req":3}"#.into()))
+        .await
+        .unwrap();
+    let stale = timeout(Duration::from_secs(5), async {
+        while let Some(msg) = ws.next().await {
+            if let Ok(Message::Text(t)) = msg {
+                assert!(
+                    !t.contains("\"type\":\"error\""),
+                    "迟到的 close 不能回 Error(会毒化同端口在途 open 的回执): {t}"
+                );
+                if t.contains("\"type\":\"ok\"") {
+                    return t;
+                }
+            }
+        }
+        panic!("连接关闭,未收到 close 回执");
+    })
+    .await
+    .unwrap();
+    assert!(stale.contains("\"message\":\"already closed\""), "{stale}");
+}
+
 /// 便利:经 WS list 消息取合并视图(设备桶合并入口 list_ports_with_meta 的线输出)。
 async fn list_views(inst: &Instance) -> Vec<ss_server::PortView> {
     let mut ws = tokio_tungstenite::connect_async(inst.url())

@@ -1034,8 +1034,10 @@ async fn handle_command(
         }
         DeviceCommand::ClosePort { port } => {
             // fire-and-forget:远端 close 幂等;句柄 Drop 触发(close_sent 标志保证
-            // 读写双句柄只发一次)。close 无在途回执——其 Ok(req)配不到任何 pending,
-            // 天然不会误配同端口在途的 open/write(请求级关联的意义所在)。
+            // 读写双句柄只发一次)。close 自身无在途回执,但回包仍会按端口兜底路由
+            // (req=None):迟到的 Ok 至多提前放行同端口在途 open/write(载荷恰为线名,
+            // 后果可接受);Error 则会毒化 open——故服务端对不在册端口的 close 必须回
+            // Ok(already closed)而非 Error,见 ws.rs Close 分支的幂等处理。
             sink_send_json(sink, &ClientMsg::Close { port, req: None }).await
         }
         DeviceCommand::SetAlias { port, alias, reply } => {
