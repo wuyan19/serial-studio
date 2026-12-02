@@ -86,11 +86,10 @@ fn convert_open_error(port: &str, e: serialport::Error) -> SerialError {
         .ok()
         .map(|ps| ps.iter().any(|p| p.port_name == port));
 
+    // PermissionDenied 不进这个启发式——两端语义不同，见 permission_error。
     let looks_busy = matches!(
         e.kind(),
-        ErrorKind::NoDevice
-            | ErrorKind::Io(std::io::ErrorKind::NotFound)
-            | ErrorKind::Io(std::io::ErrorKind::PermissionDenied)
+        ErrorKind::NoDevice | ErrorKind::Io(std::io::ErrorKind::NotFound)
     ) || is_busy_hint(&msg);
 
     if listed == Some(true) && looks_busy {
@@ -101,7 +100,7 @@ fn convert_open_error(port: &str, e: serialport::Error) -> SerialError {
         ErrorKind::NoDevice | ErrorKind::Io(std::io::ErrorKind::NotFound) => {
             SerialError::NotFound(port.to_string())
         }
-        ErrorKind::Io(std::io::ErrorKind::PermissionDenied) => SerialError::Busy(port.to_string()),
+        ErrorKind::Io(std::io::ErrorKind::PermissionDenied) => permission_error(port),
         _ => SerialError::OpenFailed {
             port: port.to_string(),
             message: msg,
@@ -119,4 +118,42 @@ fn is_busy_hint(msg: &str) -> bool {
         || m.contains("access is denied")
         || m.contains("being used by another process")
         || m.contains("sharing violation")
+}
+
+/// PermissionDenied 的平台语义：Windows 上 `ERROR_ACCESS_DENIED` 意味着端口
+/// 被别的进程独占，按占用处理；Unix 上 `EACCES` 是字面意义的无权访问
+/// （用户不在 dialout 组 / udev 权限），此时系统里往往根本没有占用者，
+/// 报 Busy 会把排查方向带偏。
+#[cfg(windows)]
+fn permission_error(port: &str) -> SerialError {
+    SerialError::Busy(port.to_string())
+}
+
+#[cfg(not(windows))]
+fn permission_error(port: &str) -> SerialError {
+    SerialError::PermissionDenied(port.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_denied_maps_per_platform() {
+        let e = serialport::Error::new(
+            serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+            "permission denied",
+        );
+        let err = convert_open_error("/dev/ttyUSB0", e);
+        #[cfg(unix)]
+        assert!(
+            matches!(&err, SerialError::PermissionDenied(p) if p == "/dev/ttyUSB0"),
+            "{err:?}"
+        );
+        #[cfg(windows)]
+        assert!(
+            matches!(&err, SerialError::Busy(p) if p == "/dev/ttyUSB0"),
+            "{err:?}"
+        );
+    }
 }

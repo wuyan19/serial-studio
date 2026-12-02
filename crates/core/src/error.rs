@@ -22,6 +22,9 @@ pub enum SerialError {
     #[error("串口 {0} 已被占用")]
     Busy(String),
 
+    #[error("串口 {0} 无权访问")]
+    PermissionDenied(String),
+
     #[error("串口 {0} 未打开")]
     NotOpen(String),
 
