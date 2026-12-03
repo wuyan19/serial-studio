@@ -17,7 +17,7 @@ devicerack = { path = "../devicerack" }
 ss-server = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
-tauri = { version = "2" }
+tauri = { version = "2", features = [] }
 clap = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
