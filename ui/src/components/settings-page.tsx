@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import type { ActionId, ConnConfig, ShortcutMap, SrvSettings } from "../types";
-import { isTauri } from "../lib";
+import { copyText, isTauri } from "../lib";
 import {
   ACTION_LABELS, DEFAULT_BINDINGS, eventToCombo, formatCombo,
   getBindings, resetAll, resetBinding, setBinding, subscribeBindings,
@@ -18,7 +18,7 @@ import {
 } from "../updater";
 import { overlayClose, useDialogA11y } from "./primitives";
 import { AccessSettings } from "./access-settings";
-import { IconCheck, IconClose, IconGear, IconInfo, IconKeyboard, IconLock, IconPlug, IconServer, IconShirt, IconWinMax, IconWinRestore } from "../icons";
+import { IconCheck, IconClose, IconCopy, IconGear, IconInfo, IconKeyboard, IconLock, IconPlug, IconServer, IconShirt, IconWinMax, IconWinRestore } from "../icons";
 import {
   buildSettingsCategories, filterSettings,
   type FilteredCategory, type SettingItemDef, type SettingsCategoryId,
@@ -90,6 +90,26 @@ export function SettingsPage({
   const local = isLocalDesktop();
   const [status, setStatus] = useState<UpdateStatus>({ state: "idle" });
   const [update, setUpdate] = useState<Update | null>(null);
+  // MCP 端点 = 页面正在用的服务：本地桌面=内置服务(127.0.0.1+设置端口,srv 未到时
+  // 退 connConfig.port——App 在本地态与 ws_port 保持同步)；Web/远程窗口=当前连接
+  // 地址(Web 即页面自己的 origin)。
+  const mcpPort = srv?.ws_port ?? connConfig.port;
+  const mcpUrl = showServer
+    ? `http://127.0.0.1:${mcpPort}/mcp`
+    : isTauri()
+      ? `${connConfig.secure ? "https" : "http"}://${connConfig.host}:${connConfig.port}/mcp`
+      : `${location.origin}/mcp`;
+  const [mcpCopied, setMcpCopied] = useState(false);
+  const mcpCopyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => clearTimeout(mcpCopyTimer.current ?? undefined), []);
+  const copyMcp = async () => {
+    // copyText 带 execCommand 兜底(Web-LAN http 非安全上下文无 navigator.clipboard);
+    // 失败静默:URL 文本仍可手动选中复制
+    if (!(await copyText(mcpUrl))) return;
+    setMcpCopied(true);
+    clearTimeout(mcpCopyTimer.current ?? undefined);
+    mcpCopyTimer.current = setTimeout(() => setMcpCopied(false), 1500);
+  };
 
   /** 应用：本地模式存服务设置；远程客户端模式应用连接。按钮统一走这里。 */
   const apply = () => {
@@ -320,9 +340,16 @@ export function SettingsPage({
                         多形态串口通信工具
                         <br />
                         本地 / 远程 双模式 · Tauri + MCP & WebSocket
-                        <br />
-                        MCP Url http://IP:PORT/mcp
                       </p>
+                      {/* 整条即复制按钮：值随形态取真实端点，点一下进剪贴板 */}
+                      <button
+                        className="about__mcp"
+                        onClick={() => void copyMcp()}
+                        title="复制 MCP URL"
+                      >
+                        {mcpCopied ? <IconCheck /> : <IconCopy />}
+                        <span>{mcpCopied ? "已复制" : mcpUrl}</span>
+                      </button>
                       <p className="about__repo">
                         {/* Tauri webview 内直接导航会顶掉应用页面 → 拦下交给 opener 开系统浏览器；
                             Web 模式是普通浏览器，走原生 <a> 新标签即可 */}

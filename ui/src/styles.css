@@ -3674,6 +3674,29 @@ button {
 .about__repo a:focus-visible {
   text-decoration: underline;
 }
+/* MCP 端点：整条即复制按钮，样式与仓库链接同族（强调色+等宽） */
+.about__mcp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 14px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.about__mcp:hover,
+.about__mcp:focus-visible {
+  text-decoration: underline;
+}
+.about__mcp svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
 /* 标题里的 .pip 不再单独着色——强调色只留给可交互元素 */
 
 /* 关于对话框：检查更新区块（仅本地桌面模式渲染） */
