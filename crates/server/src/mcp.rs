@@ -428,7 +428,7 @@ async fn tool_port_open(args: Value, principal: Option<&str>, state: &AppState) 
             resolved,
         }) => ok_text(format!(
             "已附加 {resolved}（端口已开，{} 人持有，现行配置 {} 波特——附加不改配置）",
-            config.baud_rate, holders
+            holders, config.baud_rate
         )),
         Err(e) => error_text(format!("打开失败: {e}")),
     }
