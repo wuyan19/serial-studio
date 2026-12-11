@@ -23,12 +23,16 @@ fn state_with_tools() -> TopoState {
 }
 
 async fn call(state: &TopoState, body: &str) -> Value {
-    ss_server::mcp::handle_request(body, &state.base).await
+    ss_server::mcp::handle_request(body, &state.base)
+        .await
+        .expect("带 id 的请求必有响应")
 }
 
 /// 以指定 principal（模拟 Mcp-Session-Id 头回传）调用。
 async fn call_as(state: &TopoState, token: &str, body: &str) -> Value {
-    ss_server::mcp::handle_request_with(Some(token), body, &state.base).await
+    ss_server::mcp::handle_request_with(Some(token), body, &state.base)
+        .await
+        .expect("带 id 的请求必有响应")
 }
 
 fn text(resp: &Value) -> String {

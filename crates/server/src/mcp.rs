@@ -3,6 +3,8 @@
 //! 移植自 terminal-serial，适配 serial-studio 的异步 SerialManager + 多串口：
 //! - 工具加 `port` 参数（缺省时用唯一打开的串口）
 //! - handle_request 与各 tool 函数均为 async（调 manager 的 async 方法）
+//! - 通知（无 id 字段）不产生响应：handle_request(_with) 返回 None，HTTP 层
+//!   （access_http::mcp）据此回 202 Accepted 空体（Streamable HTTP 规范）
 //! - 暴露 10 工具：list(含单口详情)/send/read/grep/clear + script(执行,code|name)
 //!   + save(含 delete)/get(含 list) 脚本库 + port_open/close。
 //!   并入的旧粒度(serial_status/debug_script/run_script/list_scripts/delete_script)
@@ -40,53 +42,69 @@ pub fn mcp_session_of(token: &str) -> Option<ss_core::SessionId> {
         .get(token)
         .copied()
 }
-pub async fn handle_request(body: &str, state: &AppState) -> Value {
+/// 处理一条 JSON-RPC 消息。返回 `None` = 通知（无 id 字段），按定义静默
+/// 接受、不产生响应——伪造回包会被标准客户端判为非法消息断连（rmcp:
+/// unrecognized JSON-RPC message）。
+pub async fn handle_request(body: &str, state: &AppState) -> Option<Value> {
     handle_request_with(None, body, state).await
 }
 
 /// 带入站会话（Mcp-Session-Id 头）的完整处理。二次宿主的集成测试用它
-/// 模拟标准客户端的头回传。
-pub async fn handle_request_with(session: Option<&str>, body: &str, state: &AppState) -> Value {
+/// 模拟标准客户端的头回传。返回 `None` 的语义同 [`handle_request`]。
+pub async fn handle_request_with(
+    session: Option<&str>,
+    body: &str,
+    state: &AppState,
+) -> Option<Value> {
     let request: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => {
-            return json!({
+            return Some(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
                 "error": { "code": -32700, "message": format!("Parse error: {}", e) }
-            });
+            }));
         }
     };
+
+    // JSON-RPC 通知（无 id 字段）不产生响应——分类只看 id 在不在，不看
+    // 方法名：initialized/cancelled/任意通知同路静默。Streamable HTTP 层把
+    // None 映射为 202 Accepted 空体。
+    if request.get("id").is_none() {
+        return None;
+    }
 
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = match request.get("method").and_then(|m| m.as_str()) {
         Some(m) => m,
         None => {
-            return json!({
+            return Some(json!({
                 "jsonrpc": "2.0", "id": id,
                 "error": { "code": -32600, "message": "Invalid Request: missing method" }
-            });
+            }));
         }
     };
     let params = request.get("params").cloned().unwrap_or(json!({}));
 
     let result = match method {
         "initialize" => json!(handle_initialize(&state.mcp_extensions)),
-        "notifications/initialized" => return json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        // 无 id 的通知已在函数头提前返回 None；此臂只兜非规范消息（给
+        // initialized 显式带 id 的老客户端）——宽容回空结果
+        "notifications/initialized" => json!({}),
         "tools/list" => json!(handle_tools_list(&state.mcp_extensions)),
         "tools/call" => handle_tools_call(&params, session, state).await,
         "prompts/list" => json!(handle_prompts_list()),
         "prompts/get" => json!(handle_prompts_get(&params)),
         "ping" => json!({}),
         _ => {
-            return json!({
+            return Some(json!({
                 "jsonrpc": "2.0", "id": id,
                 "error": { "code": -32601, "message": format!("Method not found: {}", method) }
-            });
+            }));
         }
     };
 
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
 fn handle_initialize(extensions: &[std::sync::Arc<dyn crate::mcp_ext::McpExtension>]) -> Value {
@@ -1095,6 +1113,25 @@ mod tests {
     use ss_core::{EventBus, RealPortOpener, SerialManager};
     use std::sync::Arc;
 
+    /// 请求-响应路径的便捷解包（遮蔽外层同名函数）：存量用例均走带 id 的
+    /// 请求，必有响应。通知路径（None）的断言在 notification 用例里经
+    /// `super::` 显式调真身。
+    pub(super) async fn handle_request(body: &str, state: &AppState) -> Value {
+        super::handle_request(body, state)
+            .await
+            .expect("带 id 的请求必有响应")
+    }
+
+    pub(super) async fn handle_request_with(
+        session: Option<&str>,
+        body: &str,
+        state: &AppState,
+    ) -> Value {
+        super::handle_request_with(session, body, state)
+            .await
+            .expect("带 id 的请求必有响应")
+    }
+
     /// 测试用 AppState(RealPortOpener + 空设备表;script_bus receiver 丢弃——
     /// 验证广播的测试自建 channel 保留 rx)。
     pub(super) fn make_state() -> AppState {
@@ -1150,6 +1187,38 @@ mod tests {
         )
         .await;
         assert_eq!(resp["result"]["serverInfo"]["name"], "serial-studio");
+    }
+
+    /// 通知（无 id 字段）不产生响应：返回 None，HTTP 层据此回 202 Accepted。
+    /// 分类只看 id 在不在不看方法名——任意通知同路；带 id 的消息（即便方法名
+    /// 是通知名）仍按请求回答。
+    #[tokio::test]
+    async fn notification_without_id_yields_no_response() {
+        let state = make_state();
+        for body in [
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#,
+            r#"{"jsonrpc":"2.0","method":"x/custom"}"#,
+        ] {
+            assert!(
+                super::handle_request(body, &state).await.is_none(),
+                "通知不应产生响应: {body}"
+            );
+            assert!(
+                super::handle_request_with(Some("tok"), body, &state)
+                    .await
+                    .is_none(),
+                "带头会话的通知同样静默: {body}"
+            );
+        }
+        // 带 id 的 initialized（非规范）仍按请求回答——宽容回空结果
+        let resp = super::handle_request(
+            r#"{"jsonrpc":"2.0","id":1,"method":"notifications/initialized"}"#,
+            &state,
+        )
+        .await
+        .expect("带 id 按请求");
+        assert_eq!(resp["result"], json!({}));
     }
 
     #[tokio::test]
@@ -1906,8 +1975,7 @@ mod tests {
 
 #[cfg(test)]
 mod ssh_display_tests {
-    use super::tests::make_state;
-    use super::*;
+    use super::tests::{make_state, handle_request};
     use crate::ssh::{SshAuthRecord, SshEndpointRecord, SshHostRecord, SshManager};
     use std::sync::Arc;
 

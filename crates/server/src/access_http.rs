@@ -282,6 +282,11 @@ pub(crate) async fn mcp(
         _ = policy.wait_for(|r| *r != revision) => return StatusCode::FORBIDDEN.into_response(),
         result = crate::mcp::handle_request_with(incoming.as_deref(), &body, &state) => result,
     };
+    // 通知（无 id）按规范不产生响应：202 Accepted 空体。回 JSON（哪怕是
+    // id:null 的"伪回包"）会被标准客户端判非法消息断连。
+    let Some(result) = result else {
+        return StatusCode::ACCEPTED.into_response();
+    };
     let is_init = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(str::to_string))
