@@ -19,6 +19,8 @@ export interface DeviceView {
 
 export interface PortInfo {
   name: string;
+  /** 系统枚举的硬件说明，只用于展示和搜索。 */
+  hardware?: string;
   opened: boolean;
   /** 当前持有者数（多端共享时 >1） */
   holders: number;

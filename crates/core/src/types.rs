@@ -196,6 +196,9 @@ pub enum ReleaseOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PortInfo {
     pub name: String,
+    /// 系统枚举的硬件说明，旧版对端或未知设备可缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
     pub opened: bool,
     /// 当前持有该端口的会话数（多端共享时 >1）。
     pub holders: usize,

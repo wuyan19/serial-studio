@@ -147,6 +147,7 @@ pub(crate) async fn visible_ports(
             return false;
         }
         port.locked = Some(true);
+        port.info.hardware = None;
         port.access_tls_port = config.https_available().then_some(config.tls_port);
         port.info.opened = false;
         port.info.holders = 0;

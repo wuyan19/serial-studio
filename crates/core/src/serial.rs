@@ -20,12 +20,86 @@ pub fn open(name: &str, config: &SerialConfig) -> Result<Box<dyn PortIo>, Serial
         .map_err(|e| convert_open_error(name, e))
 }
 
+/// 名称是唯一寻址键，hardware 只用于展示。
+#[derive(Clone)]
+pub(crate) struct ListedPort {
+    pub name: String,
+    pub hardware: Option<String>,
+}
+
+fn usb_label(name: &str, vid: u16, pid: u16, product: Option<&str>) -> String {
+    // Windows 的友好名称常自带 "(COM3)"。不重复端口名，也不展示设备序列号。
+    let product = product.unwrap_or_default().trim();
+    let product = product
+        .strip_suffix(&format!("({name})"))
+        .unwrap_or(product)
+        .trim();
+    let upper = product.to_ascii_uppercase();
+    // USB ID 可能对应多个型号，优先采用设备报告的具体型号。
+    let family = match (vid, pid) {
+        (0x1a86, 0x7523) => Some(("CH34", "CH340/CH341")),
+        (0x10c4, 0xea60) => Some(("CP210", "CP210x")),
+        (0x0403, 0x6001) => Some(("FT232", "FTDI FT232 系列")),
+        (0x067b, 0x2303) => Some(("PL2303", "PL2303")),
+        _ => None,
+    };
+    if let Some((prefix, label)) = family {
+        if !upper.contains(prefix) {
+            return format!("{label} USB 转串口");
+        }
+    }
+    if product.is_empty()
+        || product == name
+        || matches!(
+            upper.as_str(),
+            "USB SERIAL PORT" | "USB SERIAL DEVICE" | "USB SERIAL" | "USB2.0-SERIAL"
+        )
+    {
+        format!("USB 串口 {vid:04X}:{pid:04X}")
+    } else {
+        product.to_owned()
+    }
+}
+
+// Windows 的 serialport 将系统蓝牙串口归为 Unknown。只读当前串口映射，
+// 不扫描历史配对记录，映射不可用时保留原来的端口名。
+#[cfg(windows)]
+fn bluetooth_ports() -> windows_registry::Result<Vec<String>> {
+    let key = windows_registry::LOCAL_MACHINE.open(r"HARDWARE\DEVICEMAP\SERIALCOMM")?;
+    let ports = key
+        .values()?
+        .filter(|(path, _)| path.to_ascii_lowercase().starts_with(r"\device\bthmodem"))
+        .filter_map(|(_, value)| String::try_from(value).ok())
+        .collect();
+    Ok(ports)
+}
+
+fn hardware_label(port: &serialport::SerialPortInfo, bluetooth: &[String]) -> Option<String> {
+    use serialport::SerialPortType::*;
+    match &port.port_type {
+        UsbPort(usb) => Some(usb_label(
+            &port.port_name,
+            usb.vid,
+            usb.pid,
+            usb.product.as_deref(),
+        )),
+        BluetoothPort => Some("Bluetooth 蓝牙串口".into()),
+        Unknown if bluetooth.contains(&port.port_name) => Some("Bluetooth 蓝牙串口".into()),
+        _ => None,
+    }
+}
+
 /// 列出系统可用串口名(500ms TTL 缓存)。
 /// list 是高频路径(每 WS/IPC 客户端 × 每次列表刷新都调),Windows 枚举一次
 /// ~1-20ms 且在调用线程同步执行;USB 插拔最迟 500ms 后可见,可接受。
 pub fn list_port_names() -> Vec<String> {
+    list_ports().into_iter().map(|p| p.name).collect()
+}
+
+/// 名称与硬件描述共享一次枚举和 500ms 缓存。
+pub(crate) fn list_ports() -> Vec<ListedPort> {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(std::time::Instant, Vec<String>)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(std::time::Instant, Vec<ListedPort>)>> = Mutex::new(None);
     const TTL: std::time::Duration = std::time::Duration::from_millis(500);
 
     let mut cache = CACHE.lock().unwrap();
@@ -34,10 +108,17 @@ pub fn list_port_names() -> Vec<String> {
             return names.clone();
         }
     }
-    let names: Vec<String> = serialport::available_ports()
+    #[cfg(windows)]
+    let bluetooth = bluetooth_ports().unwrap_or_default();
+    #[cfg(not(windows))]
+    let bluetooth = Vec::new();
+    let names: Vec<ListedPort> = serialport::available_ports()
         .unwrap_or_default()
         .into_iter()
-        .map(|p| p.port_name)
+        .map(|p| ListedPort {
+            hardware: hardware_label(&p, &bluetooth),
+            name: p.port_name,
+        })
         .collect();
     *cache = Some((std::time::Instant::now(), names.clone()));
     names
@@ -137,6 +218,47 @@ fn permission_error(port: &str) -> SerialError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_description_prefers_specific_models_and_cleans_windows_names() {
+        for (vid, pid, product, expected) in [
+            (
+                0x1a86,
+                0x7523,
+                "USB-SERIAL CH340 (COM3)",
+                "USB-SERIAL CH340",
+            ),
+            (0x1a86, 0x7523, "USB2.0-Serial", "CH340/CH341 USB 转串口"),
+            (0x10c4, 0xea60, "CP2102N USB UART", "CP2102N USB UART"),
+            (0x10c4, 0xea60, "", "CP210x USB 转串口"),
+            (
+                0x0403,
+                0x6001,
+                "USB Serial Port (COM3)",
+                "FTDI FT232 系列 USB 转串口",
+            ),
+            (0x067b, 0x2303, "", "PL2303 USB 转串口"),
+            (0xabcd, 1, "  Lab Console  ", "Lab Console"),
+            (0xabcd, 1, "USB Serial Device", "USB 串口 ABCD:0001"),
+        ] {
+            assert_eq!(usb_label("COM3", vid, pid, Some(product)), expected);
+        }
+        assert_eq!(usb_label("COM3", 0xabcd, 1, None), "USB 串口 ABCD:0001");
+    }
+
+    #[test]
+    fn bluetooth_and_unknown_ports() {
+        use serialport::{SerialPortInfo, SerialPortType};
+        let mut port = SerialPortInfo {
+            port_name: "COM7".into(),
+            port_type: SerialPortType::Unknown,
+        };
+        assert_eq!(hardware_label(&port, &[]), None);
+        let expected = Some("Bluetooth 蓝牙串口".to_owned());
+        assert_eq!(hardware_label(&port, &["COM7".into()]), expected);
+        port.port_type = SerialPortType::BluetoothPort;
+        assert_eq!(hardware_label(&port, &[]), expected);
+    }
 
     #[test]
     fn permission_denied_maps_per_platform() {

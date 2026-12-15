@@ -62,6 +62,37 @@ describe("connection list drag ordering", () => {
     if (!found) throw new Error(`Missing ${scope} / ${id}`);
     return found;
   }
+  it("shows and searches hardware without changing the port identity or alias", async () => {
+    const usb = { ...row("a::COM1", "GPS"), hardware: "USB-SERIAL CH340" };
+    await render({ portGroups: [{ ...groups[0], ports: [usb, row("a::COM2")] }] });
+    expect(container.querySelectorAll(".port-item__hardware")).toHaveLength(1);
+    await render({ query: "ch340" });
+    const el = item(deviceScope("a"), serialId(usb.pid));
+    expect(el.textContent).toContain("GPS");
+    expect(el.textContent).toContain("COM1");
+    expect(el.querySelector(".port-item__name + .port-item__hardware")?.textContent).toBe("CH340");
+    expect(el.title).toContain(usb.hardware);
+    expect(ids(deviceScope("a"))).toEqual([serialId(usb.pid)]);
+    await act(async () => el.querySelector<HTMLElement>(".port-item")!.click());
+    expect(props.onTriggerPort).toHaveBeenCalledWith(usb.pid);
+  });
+
+  it.each([
+    ["CP2102N USB to UART Bridge", "CP2102N"],
+    ["FTDI FT232 系列 USB 转串口", "FT232"],
+    ["PL2303 USB 转串口", "PL2303"],
+    ["CH340/CH341 USB 转串口", "CH340/CH341"],
+    ["Bluetooth 蓝牙串口", "蓝牙"],
+    ["USB 串口 ABCD:0001", "ABCD:0001"],
+    ["Lab Console", "Lab Console"],
+  ])("keeps %s compact and preserves the full tooltip", async (hardware, label) => {
+    const port = { ...row("a::COM1"), hardware };
+    await render({ portGroups: [{ ...groups[0], ports: [port] }] });
+    const el = item(deviceScope("a"), serialId(port.pid));
+    expect(el.querySelector(".port-item__hardware")?.textContent).toBe(label);
+    expect(el.title).toContain(hardware);
+  });
+
   async function dispatch(el: HTMLElement, type: string, data: ReturnType<typeof transfer>, after = false) {
     const event = new Event(type, { bubbles: true, cancelable: true });
     Object.defineProperties(event, { dataTransfer: { value: data }, clientY: { value: after ? 90 : 10 } });

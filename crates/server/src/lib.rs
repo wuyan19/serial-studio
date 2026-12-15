@@ -282,6 +282,7 @@ pub async fn list_ports_with_meta(state: &AppState) -> Vec<PortView> {
                 locked: None,
                 access_tls_port: None,
                 info: ss_core::PortInfo {
+                    hardware: None,
                     name: ss_core::compose_port_key(&rec.id, &ep.name),
                     opened: false,
                     holders: 0,
@@ -547,6 +548,7 @@ mod tests {
             locked: None,
             access_tls_port: None,
             info: ss_core::PortInfo {
+                hardware: None,
                 name: "COM7".into(),
                 opened: true,
                 holders: 2,
@@ -579,6 +581,7 @@ mod tests {
             locked: None,
             access_tls_port: None,
             info: ss_core::PortInfo {
+                hardware: None,
                 name: "ssh-uuid::shell@2".into(),
                 opened: true,
                 holders: 1,
@@ -614,6 +617,13 @@ mod tests {
             "name": "COM3", "opened": false, "holders": 0
         }))
         .unwrap();
+        assert_eq!(legacy.info.hardware, None);
+        let usb: PortView = serde_json::from_value(serde_json::json!({
+            "name": "COM3", "opened": false, "holders": 0, "hardware": "CH340"
+        }))
+        .unwrap();
+        assert_eq!(usb.info.hardware.as_deref(), Some("CH340"));
+        assert_eq!(serde_json::to_value(usb).unwrap()["hardware"], "CH340");
         assert_eq!(legacy.kind, None);
         assert_eq!(legacy.instance, None);
         assert_eq!(legacy.device, None);
@@ -712,6 +722,7 @@ mod tests {
             access_tls_port: None,
             // 远端桶条目:hub 上报 opened/holders=3(PC1 窗口 + PC2 web + PC3 设备连接)
             info: ss_core::PortInfo {
+                hardware: None,
                 name: "uuid-pc1::COM3".into(),
                 opened: true,
                 holders: 3,
@@ -726,6 +737,7 @@ mod tests {
         let snap: HashMap<String, ss_core::PortInfo> = HashMap::from([(
             "uuid-pc1::COM3".into(),
             ss_core::PortInfo {
+                hardware: None,
                 name: "uuid-pc1::COM3".into(),
                 opened: true,
                 holders: 1,
@@ -742,6 +754,7 @@ mod tests {
             locked: None,
             access_tls_port: None,
             info: ss_core::PortInfo {
+                hardware: None,
                 name: "uuid-pc1::COM3".into(),
                 opened: true,
                 holders: 3,
@@ -755,6 +768,7 @@ mod tests {
         let snap2: HashMap<String, ss_core::PortInfo> = HashMap::from([(
             "uuid-pc1::COM3".into(),
             ss_core::PortInfo {
+                hardware: None,
                 name: "uuid-pc1::COM3".into(),
                 opened: false,
                 holders: 1,
@@ -776,6 +790,7 @@ mod tests {
             locked: None,
             access_tls_port: None,
             info: ss_core::PortInfo {
+                hardware: None,
                 name: "COM3".into(),
                 opened: false,
                 holders: 0,

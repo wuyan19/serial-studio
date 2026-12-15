@@ -1077,6 +1077,16 @@ button {
 .port-item-row--ssh .port-item,
 .port-item-row--ssh[data-opened="true"] .port-item { padding-right: 9px; }
 .port-item-row--single .port-item__name { min-width: 0; }
+.port-item__hardware {
+  min-width: 0;
+  max-width: 43%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-dim);
+  font-size: var(--fs-sm);
+  font-weight: 400;
+}
 .port-item__source { color: var(--ink-dim); font-size: var(--fs-sm); }
 .port-item__kind { flex-shrink: 0; color: var(--ink-dim); font-size: var(--fs-sm); }
 .port-item-row--single[data-editing="true"] .port-item { padding-right: 9px; }

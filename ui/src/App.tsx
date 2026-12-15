@@ -2951,6 +2951,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
           label: row.alias?.trim() ? `${row.alias}（${displayPortName(row.name)}）` : displayPortName(row.name),
           rows: [
             { label: "端口键", value: row.name, copy: true },
+            ...(row.hardware ? [{ label: "硬件信息", value: row.hardware }] : []),
             ...(d
               ? [
                   { label: "属主设备", value: d.label },

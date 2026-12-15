@@ -22,6 +22,13 @@ import { GroupHead, InlineAliasInput, PortLabel } from "./primitives";
 export const PORT_LIST_VIEW_KEY = "serial-studio-port-list-view";
 export type PortListView = "default" | "groups";
 
+// 列表只显示型号，完整描述保留在悬停提示、搜索和详情中。
+function compactHardware(description: string): string {
+  if (description === "Bluetooth 蓝牙串口") return "蓝牙";
+  const model = description.match(/\b(?:CH34\d[a-z0-9]*(?:\/CH34\d[a-z0-9]*)?|CP210[a-z0-9]+|FT232[a-z0-9]*|PL2303[a-z0-9]*)\b/i);
+  return model?.[0] ?? description.replace(/^USB 串口 (?=[0-9A-F]{4}:[0-9A-F]{4}$)/i, "");
+}
+
 export function loadPortListView(): PortListView {
   try { return localStorage.getItem(PORT_LIST_VIEW_KEY) === "groups" ? "groups" : "default"; }
   catch { return "default"; }
@@ -252,7 +259,7 @@ export function PortsPanel({
       key={`serial:${pid}`} className="port-item-row port-item-row--single"
       data-active={pid === activePort} data-opened={port.opened || undefined}
       data-force={canForce || undefined} data-editing={editing || undefined}
-      title={`${port.alias?.trim() ? `${port.alias} · ` : ""}${port.name} · ${group.detail ?? group.label}${port.locked ? " · 需要验证" : ""}`}
+      title={`${port.alias?.trim() ? `${port.alias} · ` : ""}${port.name}${port.hardware ? ` · ${port.hardware}` : ""} · ${group.detail ?? group.label}${port.locked ? " · 需要验证" : ""}`}
       onContextMenu={(event) => {
         if (editing || port.locked) return;
         event.preventDefault();
@@ -275,6 +282,7 @@ export function PortsPanel({
             {showSource && <span className="port-item__source"> · {group.label}</span>}
           </>}
         </span>
+        {!editing && port.hardware && <span className="port-item__hardware">{compactHardware(port.hardware)}</span>}
         {port.locked ? <span className="port-item__kind access-locked">需验证</span> : port.opened && port.holders > 0 && <span className="port-item__holders">{port.holders}</span>}
       </div>
       {!port.locked && <button className="port-item__edit" title={`设置 ${shown} 别名`} aria-label={`设置 ${shown} 别名`} onMouseDown={(event) => event.preventDefault()} onClick={() => onSetAliasEdit(pid)}><IconEdit /></button>}

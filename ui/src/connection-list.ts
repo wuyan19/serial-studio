@@ -56,7 +56,7 @@ export function connectionRows(
     const wholeDevice = customGroup === null || (group.kind === "ssh" && getGroupMemberships(grouping.sshAssignments, group.devId).includes(customGroup));
     const ports = wholeDevice ? group.ports : group.ports.filter((port) => customGroup !== null && getGroupMemberships(grouping.assignments, port.pid).includes(customGroup));
     const deviceMatches = !search || groupNameMatches || `${group.label} ${group.detail ?? ""}`.toLocaleLowerCase().includes(search);
-    const portMatches = (port: PortRow) => deviceMatches || `${port.name} ${port.alias ?? ""} ${port.device?.label ?? ""}`.toLocaleLowerCase().includes(search);
+    const portMatches = (port: PortRow) => deviceMatches || `${port.name} ${port.alias ?? ""} ${port.hardware ?? ""} ${port.device?.label ?? ""}`.toLocaleLowerCase().includes(search);
     if (group.kind === "ssh") {
       if (!ports.length && !wholeDevice) continue;
       // A search hit must not discard sibling sessions needed by the row's actions.

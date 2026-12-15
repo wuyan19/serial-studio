@@ -137,13 +137,14 @@ impl SerialManager {
     /// 端口名为裸名(本机端口键即裸名),与 map 键同一形态——远端设备的端口由
     /// server 层的设备客户端另行合并(见 snapshot_open_states)。
     pub async fn list_ports(&self) -> Vec<PortInfo> {
-        let names = serial::list_port_names();
+        let listed = serial::list_ports();
         let ports = self.ports.lock().await;
-        names
+        listed
             .into_iter()
-            .map(|name| {
+            .map(|serial::ListedPort { name, hardware }| {
                 let handle = ports.get(&name);
                 PortInfo {
+                    hardware,
                     opened: handle.is_some(),
                     holders: handle.map(|h| h.holders.len()).unwrap_or(0),
                     disconnected: handle.map(|h| h.disconnected).unwrap_or(false),
@@ -162,6 +163,7 @@ impl SerialManager {
             .await
             .iter()
             .map(|(name, h)| PortInfo {
+                hardware: None,
                 name: name.clone(),
                 opened: true,
                 holders: h.holders.len(),

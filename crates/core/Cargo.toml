@@ -25,3 +25,6 @@ md-5 = "0.10"
 
 # 脚本日志落盘:行时间戳/文件头时间格式化
 chrono = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
