@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "devicerack-desktop"
-version = "0.24.0"
+version = "0.24.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5458,7 +5458,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "ss-core"
-version = "0.24.0"
+version = "0.24.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5477,7 +5477,7 @@ dependencies = [
 
 [[package]]
 name = "ss-device"
-version = "0.24.0"
+version = "0.24.1"
 dependencies = [
  "dirs",
  "futures-util",
@@ -5497,7 +5497,7 @@ dependencies = [
 
 [[package]]
 name = "ss-server"
-version = "0.24.0"
+version = "0.24.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5530,7 +5530,7 @@ dependencies = [
 
 [[package]]
 name = "ss-tauri"
-version = "0.24.0"
+version = "0.24.1"
 dependencies = [
  "anyhow",
  "axum",
