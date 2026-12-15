@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/device", "crates/server", "crates/tauri-app", "crates/devicerack", "crates/devicerack-tauri", "crates/appimage-updater"]
 
 [workspace.package]
-version = "0.24.1"
+version = "0.25.0"
 edition = "2021"
 license = "MIT"
 
