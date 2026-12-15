@@ -18,7 +18,7 @@ import {
 } from "../updater";
 import { overlayClose, useDialogA11y } from "./primitives";
 import { AccessSettings } from "./access-settings";
-import { IconCheck, IconClose, IconCopy, IconGear, IconInfo, IconKeyboard, IconLock, IconPlug, IconServer, IconShirt, IconWinMax, IconWinRestore } from "../icons";
+import { IconCheck, IconClose, IconCopy, IconGear, IconInfo, IconKeyboard, IconLock, IconServer, IconShirt, IconWinMax, IconWinRestore } from "../icons";
 import {
   buildSettingsCategories, filterSettings,
   type FilteredCategory, type SettingItemDef, type SettingsCategoryId,
@@ -333,7 +333,6 @@ export function SettingsPage({
                 {c.id === "about" && (
                   <div className="settings-about">
                     <div className="about">
-                      <div className="about__mark"><IconPlug /></div>
                       <h3 className="about__name">Serial Studio</h3>
                       <p className="about__version">版本 {version || "…"}</p>
                       <p className="about__tagline">
