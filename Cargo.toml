@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/device", "crates/server", "crates/tauri-app", "crates/devicerack", "crates/devicerack-tauri"]
+members = ["crates/core", "crates/device", "crates/server", "crates/tauri-app", "crates/devicerack", "crates/devicerack-tauri", "crates/appimage-updater"]
 
 [workspace.package]
 version = "0.24.1"

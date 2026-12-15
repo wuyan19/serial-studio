@@ -38,6 +38,21 @@ struct Args {
     /// 禁用 GUI，以 headless 模式运行（仅后台服务）
     #[arg(long)]
     no_gui: bool,
+
+    /// 检查 Linux AppImage 更新后退出
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with_all = ["update", "auto_update"])]
+    check_update: bool,
+
+    /// 验签并原地更新当前 AppImage 后退出
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with = "auto_update")]
+    update: bool,
+
+    /// 启动后台服务前尝试更新 AppImage，失败时继续启动
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "no_gui")]
+    auto_update: bool,
 }
 
 fn main() {
@@ -54,6 +69,26 @@ fn main() {
         .init();
 
     let args = Args::parse();
+    #[cfg(target_os = "linux")]
+    if args.check_update || args.update || args.auto_update {
+        use ss_appimage_updater::Mode;
+        let mode = if args.check_update {
+            Mode::Check
+        } else if args.update {
+            Mode::Install
+        } else {
+            Mode::Auto
+        };
+        match ss_appimage_updater::run(mode) {
+            Err(err) if args.auto_update => eprintln!("自动更新失败，继续启动当前版本：{err:#}"),
+            Err(err) => {
+                eprintln!("更新失败：{err:#}");
+                std::process::exit(1);
+            }
+            Ok(()) if !args.auto_update => return,
+            Ok(()) => {}
+        }
+    }
     if args.no_gui {
         run_headless().expect("headless 运行失败");
     } else {

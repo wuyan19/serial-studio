@@ -121,6 +121,20 @@ The release artifact is `serial-studio.exe`.
 > re-blocked by Gatekeeper, so grab the new `.dmg` from the
 > [Releases](https://github.com/wuyan19/serial-studio/releases) page manually.
 
+### Headless updates on Linux Server
+
+Download an AppImage with these options from [Releases](https://github.com/wuyan19/serial-studio/releases), give it a stable filename and make it executable. Versions up to and including v0.24.1 require one manual upgrade first.
+
+```bash
+./serial-studio.AppImage --check-update          # Check only
+./serial-studio.AppImage --update                # Update in place and exit
+./serial-studio.AppImage --no-gui --auto-update  # Check once before starting the service
+```
+
+The updater tries GitHub first and falls back to a mirror. It verifies the signature, version and architecture before replacing the file. The account running the update needs write access to the containing directory. Manual updates exit with a nonzero status on failure. Restart any running service to use the new version.
+
+For systemd, use `ExecStart=/opt/serial-studio/serial-studio.AppImage --no-gui --auto-update`. A successful update starts the new version. If the check, download or verification fails, the current version starts. To avoid network delays at startup, use `--no-gui` alone and update manually during maintenance.
+
 ## ⚙️ Configuration
 
 Runtime config lives next to the binary:

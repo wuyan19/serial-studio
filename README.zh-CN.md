@@ -112,6 +112,20 @@ release 产物为 `serial-studio.exe`。
 > **macOS 不支持自动更新** —— 未经 Apple 公证的 app 自更新替换后会被 Gatekeeper 再次拦截，
 > 请到 [Releases](https://github.com/wuyan19/serial-studio/releases) 页手动下载新 `.dmg`。
 
+### Linux Server 无头升级
+
+首次使用时，从 [Releases](https://github.com/wuyan19/serial-studio/releases) 下载支持以下参数的 AppImage，使用固定文件名并添加执行权限。v0.24.1 及更早的版本需要先手动升级一次。
+
+```bash
+./serial-studio.AppImage --check-update          # 仅检查版本
+./serial-studio.AppImage --update                # 原地升级后退出
+./serial-studio.AppImage --no-gui --auto-update  # 启动前检查一次，随后运行后台服务
+```
+
+更新会先访问 GitHub，失败后尝试镜像。程序校验签名、版本和架构后才替换原文件，运行用户需要对所在目录有写权限。手动升级失败时返回非零退出码。已有进程仍运行原版本，重启服务后生效。
+
+systemd 可使用 `ExecStart=/opt/serial-studio/serial-studio.AppImage --no-gui --auto-update`。启动时若更新成功，会直接运行新版；检查、下载或验签失败则继续运行当前版本。若不希望网络请求延迟服务启动，只使用 `--no-gui`，在维护时手动升级并重启。
+
 ## ⚙️ 配置
 
 运行时配置放在二进制同目录：
