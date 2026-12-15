@@ -85,9 +85,14 @@ Tauri 2 · Rust (edition 2021, axum, serialport, tokio) · React 18 · TypeScrip
 
 ## 🚀 Getting started
 
+Run these commands from the repository root, where `.taurignore` makes Serial Studio
+the default Tauri app. To launch devicerack, run `cargo tauri dev` from `crates/devicerack-tauri`.
+
 ```bash
-# build frontend + release binary
+# install frontend dependencies
 npm install --prefix ui
+
+# build frontend + release binary
 cargo tauri build
 
 # or run in dev (hot-reload frontend)

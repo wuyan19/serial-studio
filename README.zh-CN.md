@@ -77,9 +77,14 @@ Tauri 2 · Rust（edition 2021，axum、serialport、tokio）· React 18 · Type
 
 ## 🚀 快速开始
 
+在仓库根目录运行以下命令。根目录的 `.taurignore` 让 Tauri 默认选择 Serial Studio。
+如需启动 devicerack，请进入 `crates/devicerack-tauri` 目录运行 `cargo tauri dev`。
+
 ```bash
-# 构建前端 + release 二进制
+# 安装前端依赖
 npm install --prefix ui
+
+# 构建前端和 release 二进制
 cargo tauri build
 
 # 或开发模式（前端热重载）
