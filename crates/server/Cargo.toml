@@ -18,6 +18,7 @@ ss-core = { workspace = true }
 ss-device = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
+rmcp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
@@ -40,6 +41,7 @@ mime_guess = "2"
 russh = { version = "0.64.1", default-features = false, features = ["ring", "flate2", "rsa"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 rand = { version = "0.10", features = ["thread_rng"] }
 # ssh files 的 unix 专属集成测试（tests/ssh_files_fallback.rs，#![cfg(unix)]）需要
 russh-sftp = "3"

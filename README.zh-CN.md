@@ -142,6 +142,11 @@ claude mcp add --scope user --transport http SerialStudio http://<host>:18700/mc
 
 ### 原始 JSON-RPC
 
+请求需带 `Accept: application/json, text/event-stream`。先调用 `initialize`，从响应头
+读取 `Mcp-Session-Id`，后续请求都带上该头。请求结果从 SSE 的 `data:` 事件读取，
+通知返回 HTTP 202 空响应。主动 DELETE 或空闲超时后，服务端异步释放该会话持有的端口和租约。
+下面是握手后的工具调用示例。
+
 ```jsonc
 {
   "jsonrpc": "2.0", "id": 1, "method": "tools/call",

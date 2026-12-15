@@ -3,8 +3,8 @@
 //! 移植自 terminal-serial，适配 serial-studio 的异步 SerialManager + 多串口：
 //! - 工具加 `port` 参数（缺省时用唯一打开的串口）
 //! - handle_request 与各 tool 函数均为 async（调 manager 的 async 方法）
-//! - 通知（无 id 字段）不产生响应：handle_request(_with) 返回 None，HTTP 层
-//!   （access_http::mcp）据此回 202 Accepted 空体（Streamable HTTP 规范）
+//! - 通知（无 id 字段）不产生响应：handle_request(_with) 返回 None，传输层
+//!   （rmcp 壳 mcp_http.rs）据此回 202 Accepted 空体（Streamable HTTP 规范）
 //! - 暴露 10 工具：list(含单口详情)/send/read/grep/clear + script(执行,code|name)
 //!   + save(含 delete)/get(含 list) 脚本库 + port_open/close。
 //!   并入的旧粒度(serial_status/debug_script/run_script/list_scripts/delete_script)
@@ -42,6 +42,22 @@ pub fn mcp_session_of(token: &str) -> Option<ss_core::SessionId> {
         .get(token)
         .copied()
 }
+
+pub(crate) async fn end_session(token: &str, state: &AppState) {
+    let session = MCP_SESSIONS
+        .lock()
+        .expect("mcp sessions lock poisoned")
+        .as_mut()
+        .and_then(|map| map.remove(token));
+    if let Some(session) = session {
+        state.manager.release_all(session).await;
+    }
+    // 租约可能尚未打开任何端口。
+    for ext in &state.mcp_extensions {
+        ext.session_ended(token);
+    }
+}
+
 /// 处理一条 JSON-RPC 消息。返回 `None` = 通知（无 id 字段），按定义静默
 /// 接受、不产生响应——伪造回包会被标准客户端判为非法消息断连（rmcp:
 /// unrecognized JSON-RPC message）。
@@ -67,23 +83,21 @@ pub async fn handle_request_with(
         }
     };
 
-    // JSON-RPC 通知（无 id 字段）不产生响应——分类只看 id 在不在，不看
-    // 方法名：initialized/cancelled/任意通知同路静默。Streamable HTTP 层把
-    // None 映射为 202 Accepted 空体。
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let valid_id = id.is_null() || id.is_number() || id.is_string();
+    let method = request.get("method").and_then(Value::as_str);
+    let Some(method) = method.filter(|_| {
+        request["jsonrpc"] == "2.0" && valid_id
+            && request.get("params").is_none_or(|p| p.is_object() || p.is_array())
+    }) else {
+        return Some(json!({
+            "jsonrpc": "2.0", "id": if valid_id { id } else { Value::Null },
+            "error": { "code": -32600, "message": "Invalid Request" }
+        }));
+    };
     if request.get("id").is_none() {
         return None;
     }
-
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
-    let method = match request.get("method").and_then(|m| m.as_str()) {
-        Some(m) => m,
-        None => {
-            return Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32600, "message": "Invalid Request: missing method" }
-            }));
-        }
-    };
     let params = request.get("params").cloned().unwrap_or(json!({}));
 
     let result = match method {
@@ -128,7 +142,11 @@ fn handle_initialize(extensions: &[std::sync::Arc<dyn crate::mcp_ext::McpExtensi
     })
 }
 
-fn handle_tools_list(extensions: &[std::sync::Arc<dyn crate::mcp_ext::McpExtension>]) -> Value {
+/// tools/list 的结果体（`{"tools":[…]}`）。pub(crate)：rmcp 壳（mcp_http.rs）与
+/// JSON 分发共用同一构造器——两路输出逐字节一致，工具面只有一份真相。
+pub(crate) fn handle_tools_list(
+    extensions: &[std::sync::Arc<dyn crate::mcp_ext::McpExtension>],
+) -> Value {
     // 域扩展可声明替代内置工具面（分叉）——任一扩展声明隐藏即隐藏（分叉是全局
     // 决策：宿主要么暴露 serial_* 要么用扩展面，不存在混搭）。无扩展=all(空)=true
     // ——serial-studio 主产品行为不变。内置 serial_*/port_* 不进清单
@@ -291,7 +309,12 @@ fn handle_tools_list(extensions: &[std::sync::Arc<dyn crate::mcp_ext::McpExtensi
     json!({ "tools": tools })
 }
 
-async fn handle_tools_call(params: &Value, session: Option<&str>, state: &AppState) -> Value {
+/// tools/call 的结果体。pub(crate)：rmcp 壳复用（principal/写闸/扩展分发都在这条链上）。
+pub(crate) async fn handle_tools_call(
+    params: &Value,
+    session: Option<&str>,
+    state: &AppState,
+) -> Value {
     let name = match params.get("name").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => return error_text("Missing tool name".into()),
@@ -1032,7 +1055,8 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
 
 // ===== prompts =====
 
-fn handle_prompts_list() -> Value {
+/// prompts/list 的结果体。pub(crate)：rmcp 壳复用同一构造器。
+pub(crate) fn handle_prompts_list() -> Value {
     json!({
         "prompts": [
             {
@@ -1049,7 +1073,9 @@ fn handle_prompts_list() -> Value {
     })
 }
 
-fn handle_prompts_get(params: &Value) -> Value {
+/// prompts/get 的结果体。pub(crate)：rmcp 壳复用同一构造器（未知 prompt 返回
+/// isError 形状的兜底仅在 JSON 面使用；rmcp 面无法表达该形状，转 -32602，见 mcp_http.rs）。
+pub(crate) fn handle_prompts_get(params: &Value) -> Value {
     let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
     match name {
         "serial_usage_guide" => json!({
@@ -1192,6 +1218,24 @@ mod tests {
     /// 通知（无 id 字段）不产生响应：返回 None，HTTP 层据此回 202 Accepted。
     /// 分类只看 id 在不在不看方法名——任意通知同路；带 id 的消息（即便方法名
     /// 是通知名）仍按请求回答。
+    #[tokio::test]
+    async fn malformed_messages_are_not_notifications() {
+        let state = make_state();
+        for body in [
+            "{}",
+            "null",
+            "[]",
+            r#"{"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":1}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","params":false}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","id":[]}"#,
+        ] {
+            let response = handle_request(body, &state).await;
+            assert_eq!(response["error"]["code"], -32600, "{body}");
+            assert_eq!(response["id"], Value::Null);
+        }
+    }
+
     #[tokio::test]
     async fn notification_without_id_yields_no_response() {
         let state = make_state();

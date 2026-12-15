@@ -23,6 +23,8 @@ pub mod macros_store;
 /// MCP JSON-RPC 层。pub 供二次宿主（topo-hub）的扩展工具做集成测试——
 /// 经 handle_request 走完整调度链（内置 + 扩展），绕过 axum 更轻。
 pub mod mcp;
+/// /mcp 的 rmcp 传输壳（Streamable HTTP）：rmcp 类型 ↔ mcp.rs JSON 面的边界转换。
+pub mod mcp_http;
 pub mod libraries;
 pub mod mcp_ext;
 pub mod script_logs;
@@ -465,14 +467,23 @@ fn asset_response(path: &str, file: rust_embed::EmbeddedFile) -> Response {
 /// 基础路由（/ws、/api/ports、/mcp），无 fallback。二次宿主（topo-hub）以
 /// base_router 起拼，追加自己的路由并替换 SPA fallback；本仓两个宿主
 /// （Tauri GUI、headless bin）仍走 create_router。
+/// /mcp 是 rmcp 的 tower 服务（route_service 嵌入，全方法交给 rmcp 分流），
+/// 外面套 access 守卫中间件（route_layer 只作用于先前已注册的路由）。
 pub fn base_router(state: AppState) -> Router {
+    let mcp = mcp_http::streamable_http(state.clone());
     Router::new()
+        .route_service("/mcp", mcp)
+        // 守卫只作用于 /mcp（route_layer 只盖先前注册的路由）；from_fn_with_state
+        // 供守卫里的 State 提取器（from_fn 的中间件自身 state 恒为 ()）
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            access_http::mcp_guard,
+        ))
         .route("/ws", get(ws::ws_handler))
         .route("/api/ports", get(list_ports))
         .route("/api/access/status", get(access_http::status))
         .route("/api/access/verify", post(access_http::verify))
         .route("/api/access/logout", post(access_http::logout))
-        .route("/mcp", post(access_http::mcp))
         .with_state(state)
 }
 

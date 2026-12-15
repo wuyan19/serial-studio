@@ -85,7 +85,7 @@
 
 ## 5. MCP 会话与工具
 
-**会话**：`initialize` 响应头加 `Mcp-Session-Id`（Streamable HTTP 标准约定），结果体同时带 `session_token` 字段兜底；租约类工具均接受可选 `token` 参数。优先级：参数 > 头 > 匿名（匿名只读）。token → Principal 注册表在内存，`label` 由 AI 在 acquire 时自报。
+**会话**：`initialize` 响应头加 `Mcp-Session-Id`（Streamable HTTP 标准约定，rmcp 传输壳签发回签）；租约类工具均接受可选 `token` 参数。优先级：参数 > 头 > 匿名（匿名只读）。token → Principal 注册表在内存，`label` 由 AI 在 acquire 时自报。（2026-12-11 rmcp 迁移：结果体不再带 `session_token` 兜底字段——rmcp 类型化 initialize 结果无法携带自定义字段，头即 token，见 `docs/rmcp-migration-design.md`。）
 
 **工具面**（2026-11-05 设备本体论重写，`docs/mcp-tools-design.md`；分叉声明：内置 `serial_*`/`port_*` 不进 tools/list——McpExtension `builtin_tools_visible()=false`；管理 6 个经 `is_admin_tool()` 隐藏）：
 

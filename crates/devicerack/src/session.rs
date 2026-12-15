@@ -423,6 +423,13 @@ impl SessionManager {
         closed
     }
 
+    pub(crate) fn forget_token(&self, token: &str) {
+        self.sessions
+            .lock()
+            .expect("session lock poisoned")
+            .retain(|(owner, _), _| owner != token);
+    }
+
     fn append_shadow(&self, token: &str, port_key: &str, bytes: &[u8]) {
         let mut g = self.sessions.lock().expect("session lock poisoned");
         g.entry((token.to_string(), port_key.to_string()))

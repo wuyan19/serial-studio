@@ -31,6 +31,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Web 框架（统一 HTTP + WS + MCP）
 axum = { version = "0.7", features = ["ws"] }
 
+# MCP 官方 SDK：/mcp 端点的 Streamable HTTP 协议壳（工具逻辑在 mcp.rs JSON 面）
+rmcp = { version = "3.11", features = ["server", "transport-streamable-http-server"] }
+
 # 串口
 serialport = "4.7"
 

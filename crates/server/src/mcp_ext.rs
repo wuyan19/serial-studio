@@ -39,6 +39,9 @@ pub trait McpExtension: Send + Sync + 'static {
         None
     }
 
+    /// HTTP 会话结束，manager 已释放该会话的端口。清理扩展持有的会话资源。
+    fn session_ended(&self, _token: &str) {}
+
     /// 处理 tools/call。返回 None 表示"非本扩展的工具名"，交回调度链；
     /// 返回 Some 则是完整 MCP 工具结果（content 数组），与内置工具同构。
     ///

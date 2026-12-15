@@ -71,6 +71,8 @@ struct Fixture {
     state: AppState,
     server: tokio::task::JoinHandle<()>,
     addr: SocketAddr,
+    /// MCP 会话头（initialize 惰性握手一次，后续 tools/call 回传）
+    mcp_session: tokio::sync::OnceCell<String>,
 }
 
 impl Drop for Fixture {
@@ -137,6 +139,7 @@ impl Fixture {
             state,
             server,
             addr,
+            mcp_session: Default::default(),
         }
     }
 
@@ -180,10 +183,38 @@ impl Fixture {
         }).await.unwrap()
     }
 
+    /// MCP 调用（标准客户端流程）：首次 initialize 取 Mcp-Session-Id（rmcp 会话
+    /// 模式必须带头），之后 tools/call 回传头。响应是 SSE 帧流——提取 data 事件
+    /// 里的 JSON-RPC 消息（断言逻辑与迁移前一致，仅传输形态适配）。
     async fn mcp(&self, name: &str, arguments: Value) -> (String, Value) {
+        let accept = "Accept: application/json, text/event-stream\r\n";
+        let session = self
+            .mcp_session
+            .get_or_init(|| async {
+                let request = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"access-policy-test","version":"0"}}});
+                let (head, _) = self.http("POST", "/mcp", accept, &request.to_string()).await;
+                head.lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.trim()
+                            .eq_ignore_ascii_case("mcp-session-id")
+                            .then(|| value.trim().to_string())
+                    })
+                    .expect("initialize 应回签 Mcp-Session-Id")
+            })
+            .await;
+        let headers = format!("{accept}Mcp-Session-Id: {session}\r\n");
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
-        let (head, body) = self.http("POST", "/mcp", "", &request.to_string()).await;
-        (head, serde_json::from_str(&body).unwrap_or(Value::Null))
+        let (head, body) = self.http("POST", "/mcp", &headers, &request.to_string()).await;
+        let data = body.lines().find_map(|line| {
+            line.strip_prefix("data:")
+                .map(str::trim_start)
+                .filter(|d| !d.is_empty())
+        });
+        (
+            head,
+            data.and_then(|d| serde_json::from_str(d).ok()).unwrap_or(Value::Null),
+        )
     }
 }
 

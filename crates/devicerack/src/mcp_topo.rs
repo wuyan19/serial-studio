@@ -807,6 +807,13 @@ fn channel_schema() -> Value {
 }
 
 impl McpExtension for TopoTools {
+    fn session_ended(&self, token: &str) {
+        self.sessions.forget_token(token);
+        for lease in self.leases.of_token(token) {
+            let _ = self.leases.release(&lease.id, token);
+        }
+    }
+
     /// 分叉声明：内置 serial_*/port_* 不进 tools/list（tools/call 照常分发）。
     fn builtin_tools_visible(&self) -> bool {
         false

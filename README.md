@@ -159,6 +159,12 @@ Other MCP clients (Claude Desktop, etc.): add an HTTP MCP server pointing at the
 }
 ```
 
+Handshake first: `initialize` returns the session's `Mcp-Session-Id` header — echo it
+back on every follow-up request (with `Accept: application/json, text/event-stream`);
+read the JSON-RPC result from the SSE data event. Notifications get an empty 202.
+DELETE and idle expiry trigger asynchronous cleanup of ports and leases held by the
+session ID. Resources held under a separate explicit tool token retain their own lifetime.
+
 ## 🔌 Board integration (custom device side)
 
 You don't need the full serial-studio on the board: implement the device-side subset of the

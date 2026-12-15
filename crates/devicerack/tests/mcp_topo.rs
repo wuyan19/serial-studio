@@ -354,6 +354,12 @@ async fn lease_flow_and_io_gate() {
     )
     .await;
     assert!(resp["result"]["isError"].is_null());
+
+    let tools = &state.base.mcp_extensions[0];
+    tools.session_ended("tok-a");
+    assert_eq!(state.leases.of_token("tok-b").len(), 1);
+    tools.session_ended("tok-b");
+    assert!(state.leases.of_token("tok-b").is_empty());
 }
 
 /// 通道寻址（I/O 工具的 channel 参数）：序号 / 标签子串 / 缺省规则 / 越界报错。

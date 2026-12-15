@@ -257,13 +257,14 @@ pub(crate) async fn logout(
         .into_response()
 }
 
-/// MCP HTTP 入口（access 保护之上的标准 Streamable HTTP 会话头）：
-/// 读入站 `Mcp-Session-Id` 头（principal 来源之一），initialize 时回签同名头
-/// （结果体同带一份 `session_token` 供不读头的客户端显式传工具 token 参数）。
-pub(crate) async fn mcp(
+/// MCP 传输守卫（access 保护，包在 rmcp 壳外）：blocked_all 直接 403；订阅策略
+/// revision 与请求处理竞速——策略变更掐断在途请求（403）。会话头回签/202 映射/
+/// JSON-RPC 解析全部移交 rmcp 壳（mcp_http.rs）；工具执行段的竞速由
+/// McpService::call_tool 内的第二段 select! 覆盖（200/SSE 头先于工具执行返回）。
+pub(crate) async fn mcp_guard(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: String,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
 ) -> Response {
     if state.access.blocked_all() {
         return StatusCode::FORBIDDEN.into_response();
@@ -273,33 +274,11 @@ pub(crate) async fn mcp(
     if state.access.blocked_all() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let incoming = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let result = tokio::select! {
+    req.extensions_mut()
+        .insert(crate::mcp_http::PolicyRevision(revision));
+    tokio::select! {
         biased;
-        _ = policy.wait_for(|r| *r != revision) => return StatusCode::FORBIDDEN.into_response(),
-        result = crate::mcp::handle_request_with(incoming.as_deref(), &body, &state) => result,
-    };
-    // 通知（无 id）按规范不产生响应：202 Accepted 空体。回 JSON（哪怕是
-    // id:null 的"伪回包"）会被标准客户端判非法消息断连。
-    let Some(result) = result else {
-        return StatusCode::ACCEPTED.into_response();
-    };
-    let is_init = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(str::to_string))
-        .as_deref()
-        == Some("initialize");
-    let token = is_init
-        .then(|| result["result"]["session_token"].as_str().map(str::to_string))
-        .flatten();
-    let mut out = Json(result).into_response();
-    if let Some(token) = token {
-        if let Ok(hv) = axum::http::HeaderValue::from_str(&token) {
-            out.headers_mut().insert("mcp-session-id", hv);
-        }
+        _ = policy.wait_for(|r| *r != revision) => StatusCode::FORBIDDEN.into_response(),
+        response = next.run(req) => response,
     }
-    out
 }
