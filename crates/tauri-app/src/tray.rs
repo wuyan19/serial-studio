@@ -41,7 +41,10 @@ pub fn setup(app: &AppHandle) {
             return;
         }
     };
-    // 图标用应用默认图标（bundle icons 的多分辨率源）。
+    // Windows 托盘单独使用无外边距版本，保持任务栏图标原有尺寸。
+    #[cfg(windows)]
+    let icon = Some(tauri::include_image!("icons/tray-windows.png"));
+    #[cfg(not(windows))]
     let icon = app.default_window_icon().cloned();
     let builder = TrayIconBuilder::with_id("main")
         .tooltip("Serial Studio")

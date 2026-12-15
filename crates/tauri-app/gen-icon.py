@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 生成 icon-source.svg：Apple 标准 squircle 底 + teal 串口插头字形。
+# 生成 icon-source.svg：Apple 标准 squircle 底 + S 形信号线与收发端点。
 #
 # 对齐 Apple macOS 应用图标规范：
 # - 1024 画布，四周留 100px 透明边距（可见图形 ~824px，即 80%）—— macOS 图标需此留白，
@@ -13,9 +13,15 @@
 #   半径 = 图形边长 × 0.225（824 → 185.4），平滑系数 ξ = 0.6（Figma 匹配
 #   Apple 图标的取值）；残差 rms ≈ 0.3px@512。
 #
-# 改 RADIUS_F / SMOOTHING / ART / PAD 后重跑：python gen-icon.py（输出 icon-source.svg）。
-# 再 `cargo tauri icon icon-source.svg -o icons` 生成全套。
+# 运行 python gen-icon.py，生成 SVG 和各平台图标。
+# Windows 使用较小的透明边距，不能只用默认 SVG 覆盖全部资源。
 import math
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parent
 
 ART = 824          # 可见图形边长（1024 - 2*100 留白）
 PAD = 100
@@ -64,24 +70,52 @@ squircle = f"""
     c {f(c)} {f(-d)} {f(b + c)} {f(-d)} {f(a + b + c)} {f(-d)}
     Z"""
 
-# 字形（IconPlug，24-viewBox）缩放到图形的 ~53%，居中
-glyph_size = ART * 0.53          # ~437
-scale = glyph_size / 24          # ~18.2
-off = (1024 - glyph_size) / 2    # ~293.5
-glyph_tf = f"translate({off:.1f} {off:.1f}) scale({scale:.2f})"
-
+# 两段半圆与三条平行线构成 S，收发端点绕中心对称。
 svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <path d="{squircle}" fill="#efebe2" />
-  <g transform="{glyph_tf}" fill="none" stroke="#0c7f73" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M9 2v6" />
-    <path d="M15 2v6" />
-    <rect x="7" y="8" width="10" height="6" rx="1.5" />
-    <path d="M9 14v3a3 3 0 0 0 6 0v-3" />
-    <path d="M12 20v2" />
+  <path d="{squircle}" fill="#ffffff" />
+  <g transform="rotate(-24 512 512)" fill="#000">
+    <path d="M588 308 H407 A102 102 0 0 0 407 512 H617 A102 102 0 0 1 617 716 H436"
+          fill="none" stroke="#000" stroke-width="100" stroke-linecap="round"/>
+    <circle cx="744" cy="308" r="56"/>
+    <circle cx="280" cy="716" r="56"/>
   </g>
 </svg>
 """
 
-with open("icon-source.svg", "w", encoding="utf-8") as fp:
-    fp.write(svg)
-print(f"wrote icon-source.svg: Apple squircle R={R:.1f} xi={SMOOTHING}, art={ART}px (pad {PAD}), glyph {glyph_size:.0f}px")
+
+def export(source, output):
+    subprocess.run(["cargo", "tauri", "icon", source, "-o", output], cwd=ROOT, check=True)
+
+
+source = ROOT / "icon-source.svg"
+icons = ROOT / "icons"
+source.write_text(svg, encoding="utf-8")
+
+# Windows 任务栏 24px 图标每边约留 1px。只缩小取景框，底板与字形同步放大。
+win_size = round(ART * 24 / 22)
+
+
+def windows_svg(size):
+    inset = (1024 - size) / 2
+    return svg.replace('viewBox="0 0 1024 1024"',
+                       f'viewBox="{inset:g} {inset:g} {size} {size}"')
+
+
+with TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    win_source = work / "windows.svg"
+    win_source.write_text(windows_svg(win_size), encoding="utf-8")
+    export(source, work / "default")
+    export(win_source, work / "windows")
+    icons.mkdir(exist_ok=True)
+    # 系统托盘占用空间小，去掉外圈透明留白，保留圆角。
+    tray_source = work / "tray.svg"
+    tray_source.write_text(windows_svg(ART), encoding="utf-8")
+    subprocess.run(["cargo", "tauri", "icon", tray_source, "-p", "32", "-o", work / "tray"],
+                   cwd=ROOT, check=True)
+    shutil.copyfile(work / "tray" / "32x32.png", icons / "tray-windows.png")
+    for asset in (work / "default").iterdir():
+        if asset.is_file():
+            if asset.suffix == ".ico" or asset.name.endswith("Logo.png"):
+                asset = work / "windows" / asset.name
+            shutil.copyfile(asset, icons / asset.name)
