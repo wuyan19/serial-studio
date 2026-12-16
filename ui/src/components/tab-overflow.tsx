@@ -1,23 +1,37 @@
-import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
 export function TabOverflow({ scrollRef, children }: {
   scrollRef: RefObject<HTMLDivElement>;
   children: ReactNode;
 }) {
   const stripRef = useRef<HTMLDivElement>(null);
-  const [edges, setEdges] = useState({ overflow: false, before: false, after: false });
+  const [edges, setEdges] = useState({ before: false, after: false });
+  const measure = useCallback(() => {
+    const strip = stripRef.current;
+    const scroll = scrollRef.current;
+    if (!strip || !scroll) return;
+    // Compare against the full strip so controls cannot create their own overflow.
+    const overflow = scroll.scrollWidth > strip.clientWidth + 1;
+    const before = overflow && scroll.scrollLeft > 1;
+    const after = overflow && scroll.scrollWidth - scroll.clientWidth - scroll.scrollLeft > 1;
+    setEdges(previous => previous.before === before && previous.after === after
+      ? previous : { before, after });
+  }, [scrollRef]);
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    // Keep the last tab flush when the visible controls change the viewport width.
+    if (edges.before && !edges.after) {
+      scroll.scrollLeft = scroll.scrollWidth - scroll.clientWidth;
+    }
+    measure();
+  }, [edges, measure, scrollRef]);
+
   useLayoutEffect(() => {
     const strip = stripRef.current;
     const scroll = scrollRef.current;
     if (!strip || !scroll) return;
-    const measure = () => {
-      // Compare against the full strip so controls cannot create their own overflow.
-      const overflow = scroll.scrollWidth > strip.clientWidth + 1;
-      const before = overflow && scroll.scrollLeft > 1;
-      const after = overflow && scroll.scrollWidth - scroll.clientWidth - scroll.scrollLeft > 1;
-      setEdges(previous => previous.overflow === overflow && previous.before === before && previous.after === after
-        ? previous : { overflow, before, after });
-    };
     const resize = new ResizeObserver(() => {
       const active = scroll.querySelector<HTMLElement>(".tab[data-active='true']");
       if (active) {
@@ -31,7 +45,7 @@ export function TabOverflow({ scrollRef, children }: {
     const observeTabs = () => {
       resize.disconnect();
       resize.observe(strip);
-      resize.observe(scroll);
+      // Arrow visibility changes the viewport without resizing the strip or tabs.
       Array.from(scroll.children).forEach(tab => resize.observe(tab));
       measure();
     };
@@ -44,18 +58,20 @@ export function TabOverflow({ scrollRef, children }: {
       mutations.disconnect();
       scroll.removeEventListener("scroll", measure);
     };
-  }, [scrollRef]);
+  }, [measure, scrollRef]);
   const page = (direction: number) => {
     const scroll = scrollRef.current;
     if (scroll) scroll.scrollBy({ left: direction * Math.max(1, scroll.clientWidth * .75), behavior: "smooth" });
   };
   return <div ref={stripRef} className="tab-strip">
+    {edges.before && <div className="tab-strip__controls tab-strip__controls--before">
+      <button type="button" className="tab-strip__arrow" aria-label="查看前面的标签" title="查看前面的标签" onClick={() => page(-1)}>‹</button>
+    </div>}
     <div className="tab-strip__window" data-before={edges.before || undefined} data-after={edges.after || undefined}>
       {children}
     </div>
-    {edges.overflow && <div className="tab-strip__controls" role="group" aria-label="标签栏滚动">
-      <button type="button" className="tab-strip__arrow" aria-label="查看前面的标签" title={edges.before ? "查看前面的标签" : "已到第一个标签"} disabled={!edges.before} onClick={() => page(-1)}>‹</button>
-      <button type="button" className="tab-strip__arrow" aria-label="查看后面的标签" title={edges.after ? "后面还有标签，点击继续查看" : "已到最后一个标签"} disabled={!edges.after} onClick={() => page(1)}>›</button>
+    {edges.after && <div className="tab-strip__controls tab-strip__controls--after">
+      <button type="button" className="tab-strip__arrow" aria-label="查看后面的标签" title="查看后面的标签" onClick={() => page(1)}>›</button>
     </div>}
   </div>;
 }

@@ -1861,10 +1861,10 @@ button {
   display: flex;
   align-items: center;
   flex-shrink: 0;
-  gap: 2px;
   padding: 0 4px;
-  border-left: 1px solid var(--hairline-soft);
 }
+.tab-strip__controls--before { box-shadow: inset -1px 0 var(--hairline-soft); }
+.tab-strip__controls--after { box-shadow: inset 1px 0 var(--hairline-soft); }
 .tab-strip__arrow {
   display: inline-flex;
   align-items: center;
@@ -1880,8 +1880,7 @@ button {
   font-size: var(--fs-xl);
   cursor: pointer;
 }
-.tab-strip__arrow:hover:not(:disabled) { background: var(--surface-3); }
-.tab-strip__arrow:disabled { color: var(--ink-faint); opacity: .35; cursor: default; }
+.tab-strip__arrow:hover { background: var(--surface-3); }
 .group__body {
   display: flex;
   flex: 1;
