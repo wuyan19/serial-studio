@@ -62,8 +62,9 @@ describe("tab overflow navigation", () => {
     expect(container.querySelector(".tab-strip__controls")).toBeNull();
     dimensions.content = 800; dimensions.viewport = 340;
     await resize();
-    expect(button("before").disabled).toBe(true);
-    expect(button("after").disabled).toBe(false);
+    expect(button("before")).toBeNull();
+    expect(windowElement().previousElementSibling).toBeNull();
+    expect(button("after")).not.toBeNull();
     expect(windowElement().dataset.before).toBeUndefined();
     expect(windowElement().dataset.after).toBe("true");
   });
@@ -74,13 +75,16 @@ describe("tab overflow navigation", () => {
     await act(async () => button("after").click());
     expect(scroll.scrollBy).toHaveBeenLastCalledWith({ left: 255, behavior: "smooth" });
     await scrollTo(200);
+    expect(windowElement().previousElementSibling?.firstElementChild).toBe(button("before"));
+    expect(windowElement().nextElementSibling?.firstElementChild).toBe(button("after"));
     expect(windowElement().dataset.before).toBe("true");
     expect(windowElement().dataset.after).toBe("true");
     await act(async () => button("before").click());
     expect(scroll.scrollBy).toHaveBeenLastCalledWith({ left: -255, behavior: "smooth" });
     await scrollTo(460);
-    expect(button("after").disabled).toBe(true);
-    expect(button("before").disabled).toBe(false);
+    expect(button("after")).toBeNull();
+    expect(windowElement().nextElementSibling).toBeNull();
+    expect(button("before")).not.toBeNull();
     expect(windowElement().dataset.after).toBeUndefined();
   });
 
@@ -97,6 +101,7 @@ describe("tab overflow navigation", () => {
     await resize();
     expect(container.querySelector(".tab-strip__controls")).toBeNull();
     expect(observe).toHaveBeenCalledWith(scroll.children[0]);
+    expect(observe).not.toHaveBeenCalledWith(scroll);
   });
 
   it("keeps the active tab visible after the available width changes", async () => {
@@ -107,10 +112,10 @@ describe("tab overflow navigation", () => {
     dimensions.content = 800; dimensions.viewport = 340;
     await resize();
     expect(scroll.scrollLeft).toBe(110);
-    expect(button("before").disabled).toBe(false);
+    expect(button("before")).not.toBeNull();
     await scrollTo(0);
     expect(scroll.scrollLeft).toBe(0);
-    expect(button("before").disabled).toBe(true);
+    expect(button("before")).toBeNull();
   });
 
   it("disconnects observers and its scroll listener on unmount", async () => {
