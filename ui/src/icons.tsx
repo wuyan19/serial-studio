@@ -388,29 +388,22 @@ export function IconExport({ className }: IconProps) {
   );
 }
 
-/** 中心+四向节点(拓扑/枢纽):主区未打开端口时的空态图标。
- *  用户手绘原稿 0 0 100 视图,笔宽 2(等比到 24 视图 ≈0.5,故独立 svg 不走 24 视图的 Svg 包装,
- *  保持原比例的轻线条观感)。 */
-export function IconHub({ className }: IconProps) {
+/** 应用图标 S 形笔迹(与 crates/tauri-app/icon-source.svg 同一笔迹,无底板):主区未打开端口时的空态标识。
+ *  currentColor 着色随主题自适应,空态处由 .term-empty__icon 给灰+降透明(水印式)。
+ *  viewBox 裁掉图标源四周 100px 透明留白。 */
+export function IconAppMark({ className }: IconProps) {
   return (
-    <svg
-      className={className}
-      viewBox="0 0 100 100"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      aria-hidden="true"
-    >
-      <circle cx="50" cy="50" r="15" />
-      <circle cx="50" cy="16" r="8" />
-      <circle cx="50" cy="84" r="8" />
-      <circle cx="16" cy="50" r="8" />
-      <circle cx="84" cy="50" r="8" />
-      <line x1="50" y1="24" x2="50" y2="35" />
-      <line x1="50" y1="65" x2="50" y2="76" />
-      <line x1="24" y1="50" x2="35" y2="50" />
-      <line x1="65" y1="50" x2="76" y2="50" />
+    <svg className={className} viewBox="100 100 824 824" fill="none" aria-hidden="true">
+      <g transform="rotate(-24 512 512)">
+        <path
+          d="M588 308 H407 A102 102 0 0 0 407 512 H617 A102 102 0 0 1 617 716 H436"
+          stroke="currentColor"
+          strokeWidth={100}
+          strokeLinecap="round"
+        />
+        <circle cx="744" cy="308" r={56} fill="currentColor" />
+        <circle cx="280" cy="716" r={56} fill="currentColor" />
+      </g>
     </svg>
   );
 }

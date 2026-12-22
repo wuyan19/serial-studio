@@ -1966,7 +1966,7 @@ button {
   min-width: 0;
   min-height: 0;
 }
-/* 空状态(VS Code 空编辑器式):上方小淡水印图标,下方动作文字居左+键帽居右的行式列表 */
+/* 空状态(VS Code 空编辑器式):上方灰色 S 形应用笔迹水印图标,下方动作文字居左+键帽居右的行式列表 */
 .term-empty {
   position: absolute;
   inset: 0;
