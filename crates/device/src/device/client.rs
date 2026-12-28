@@ -92,7 +92,7 @@ pub(crate) async fn connect_device(
             .map_err(|_| "远程授权凭证无效")?;
         request.headers_mut().insert("Authorization", value);
     }
-    let tcp = tokio::net::TcpStream::connect((host, port))
+    let tcp = crate::endpoint::connect(host, port)
         .await
         .map_err(|e| e.to_string())?;
     let stream: Box<dyn DeviceSocket> = if secure {
@@ -129,6 +129,26 @@ pub(crate) async fn connect_device(
         return Err("远程设备未开启 HTTP 访问验证或版本不支持".into());
     }
     Ok(socket)
+}
+
+#[tokio::test]
+#[ignore = "requires SS_TEST_LOCAL_HOST running Serial Studio on port 18700"]
+async fn measure_local_ws() {
+    let dev = RemoteDevice {
+        host: std::env::var("SS_TEST_LOCAL_HOST").unwrap(),
+        port: 18700,
+        id: "probe".into(),
+        nickname: None,
+        secure_port: None,
+        verify_http: false,
+    };
+    let start = std::time::Instant::now();
+    let mut ws = tokio::time::timeout(CONNECT_TIMEOUT, connect_device(&dev, None, false))
+        .await
+        .unwrap()
+        .unwrap();
+    println!("WebSocket handshake {:?}", start.elapsed());
+    let _ = ws.close(None).await;
 }
 
 fn tls_client_config() -> Result<Arc<tokio_rustls::rustls::ClientConfig>, String> {

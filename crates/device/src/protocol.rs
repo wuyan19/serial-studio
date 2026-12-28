@@ -142,6 +142,10 @@ pub enum ServerMsg {
     SshHosts {
         hosts: Vec<crate::ssh::SshHostRecord>,
     },
+    SshResolved {
+        request_id: String,
+        ips: Vec<String>,
+    },
     /// ssh_test 的直接回复:可达性/认证结果(错误信息为空串 = 成功)。
     SshTestResult {
         host_id: String,
@@ -281,6 +285,8 @@ pub enum ClientMsg {
     SshSave {
         hosts: Vec<crate::ssh::SshHostRecord>,
     },
+    /// 按已注册的 SSH 设备 ID 查询，不接受任意主机名。
+    SshResolve { host_id: String, request_id: String },
     /// SSH 设备测试连接(建连+认证,即拆;不动会话池)。hostId 定位注册表条目。
     SshTest {
         host_id: String,

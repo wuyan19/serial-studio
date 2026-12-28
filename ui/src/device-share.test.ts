@@ -21,6 +21,11 @@ describe("device share URLs", () => {
     expect(parseDeviceShareUrl(createDeviceShareUrl({ host: "8.8.8.8", port: 65535 }))).toEqual({ host: "8.8.8.8", port: 65535 });
   });
 
+  it.each(["server.local", "lab.example.org"])("round-trips %s", (host) => {
+    const address = { host, port: 18700 };
+    expect(parseDeviceShareUrl(createDeviceShareUrl(address))).toEqual(address);
+  });
+
   it("preserves HTTPS in a protected service share link", () => {
     const secure = { ...a, port: 18702, secure: true };
     expect(createDeviceShareUrl(secure)).toBe(`https://${a.host}:18702/${SHARE_FRAGMENT}`);
@@ -28,7 +33,7 @@ describe("device share URLs", () => {
   });
 
   it.each([
-    "127.0.0.1", "127.1.2.3", "localhost", "0.0.0.0", "0.1.2.3", "169.254.1.1",
+    "a.localhost", "bad..local", "-bad.local", "127.0.0.1", "127.1.2.3", "localhost", "0.0.0.0", "0.1.2.3", "169.254.1.1",
     "224.1.2.3", "255.255.255.255", "256.1.2.3", "192.168.1", "192.168.01.1",
     "3232235777", "0xc0a80101", "[::1]", "[fe80::1]", "192.168.1.1.evil.test",
     "user@192.168.1.1", "192.168.1.1@10.0.0.1", "192.168.1.1%00.evil.test",

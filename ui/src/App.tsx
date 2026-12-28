@@ -489,6 +489,27 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
+  // Browser connections resolve the web origin outside the service. SSH resolves on its server.
+  const detailHost = deviceDetail?.kind === "ssh"
+    ? sshHosts.find((h) => h.id === deviceDetail.id)?.host
+    : isLocal && deviceDetail?.kind === "remote" ? remotes.find((d) => d.id === deviceDetail.id)?.host : undefined;
+  const [resolution, setResolution] = useState<{ host: string; ips: string[] }>();
+  useEffect(() => {
+    setResolution(undefined);
+    const transport = cmdTransport();
+    if (!detailHost || !deviceDetail?.id || !transport) return;
+    let active = true;
+    void transport.resolveDevice(deviceDetail.id, deviceDetail.kind === "ssh")
+      .catch(() => [])
+      .then((ips) => { if (active) setResolution({ host: detailHost, ips }); });
+    return () => { active = false; };
+  }, [cmdTransport, detailHost, deviceDetail, connected]);
+  const resolvedRows = !detailHost ? [] : resolution?.host !== detailHost
+    ? [{ label: "解析 IP", value: "解析中…" }]
+    : resolution.ips.length === 0 ? [{ label: "解析 IP", value: "未能解析" }]
+    : resolution.ips.filter((ip) => ip !== detailHost).map((ip) => ({
+      label: ip.includes(":") ? "IPv6" : "IPv4", value: ip, copy: true,
+    }));
   const libraryScope = isLocal ? "local" : `${remotes[0]?.host}:${remotes[0]?.port}`;
   const macroSource = useMemo(() => sharedLibrarySource<Macro>("macros", libraryScope, cmdTransport), [libraryScope, cmdTransport]);
   const scriptSource = useMemo(() => sharedLibrarySource<Script>("scripts", libraryScope, cmdTransport), [libraryScope, cmdTransport]);
@@ -2851,6 +2872,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
               label: dev.nickname?.trim() || `${dev.host}:${dev.port}`,
               rows: [
                 { label: "地址", value: `${dev.host}:${dev.port}`, copy: true },
+                ...resolvedRows,
                 { label: "昵称", value: dev.nickname?.trim() || "未设置" },
                 { label: "设备 ID", value: dev.id, copy: true },
               ],
@@ -2870,6 +2892,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
               label: host.nickname?.trim() || `${host.username}@${host.host}`,
               rows: [
                 { label: "地址", value: `${host.host}:${host.port}`, copy: true },
+                ...resolvedRows,
                 { label: "用户", value: host.username },
                 { label: "认证", value: sshAuthLabel(host.auth) },
                 { label: "设备 ID", value: host.id, copy: true },

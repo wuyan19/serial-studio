@@ -9,7 +9,7 @@
 //! 经 `pub use` 重导出设备域模块——下游（tauri-app/topo-hub）零改动。
 
 // 设备域重导出（ss-device 的模块原路径在 ss-server 命名空间可见）
-pub use ss_device::{address, device, port_groups, port_meta_store, protocol, remotes_store, ssh};
+pub use ss_device::{address, device, endpoint, port_groups, port_meta_store, protocol, remotes_store, ssh};
 pub use ss_device::{
     bare_name_of, endpoint_kind, instance_no, legacy_origin_view, local_device_view,
     passthrough_port_key, rewrite_remote_device, ssh_device_view, DeviceView, PortView,

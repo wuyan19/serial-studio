@@ -126,6 +126,18 @@ fn key_type_of(pk: &PublicKeyOrCertificate) -> String {
     alg.as_str().to_string()
 }
 
+async fn connect_ssh<H: client::Handler<Error = russh::Error> + Send + 'static>(
+    record: &SshHostRecord,
+    checker: H,
+) -> Result<client::Handle<H>, russh::Error> {
+    let config = client_config(record);
+    let socket = crate::endpoint::connect(&record.host, record.port).await?;
+    if config.nodelay {
+        let _ = socket.set_nodelay(true);
+    }
+    client::connect_stream(config, socket, checker).await
+}
+
 fn client_config(record: &SshHostRecord) -> Arc<client::Config> {
     let mut config = client::Config {
         inactivity_timeout: None,
@@ -144,17 +156,13 @@ pub fn trust_host_key(record: SshHostRecord) -> Result<String, String> {
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|_| "无 tokio 运行时(内部错误)".to_string())?;
     rt.block_on(async {
-        let config = client_config(&record);
         let checker = TrustAndRecordChecker {
             seen: Arc::clone(&seen),
         };
-        let handle = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            client::connect(config, (record.host.as_str(), record.port), checker),
-        )
-        .await
-        .map_err(|_| format!("连接 {}:{} 超时", record.host, record.port))?
-        .map_err(|e| format!("连接失败: {e}"))?;
+        let handle = tokio::time::timeout(CONNECT_TIMEOUT, connect_ssh(&record, checker))
+            .await
+            .map_err(|_| format!("连接 {}:{} 超时", record.host, record.port))?
+            .map_err(|e| format!("连接失败: {e}"))?;
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "trusted", "Serial Studio")
             .await;
@@ -239,6 +247,32 @@ impl client::Handler for TrustAndRecordChecker {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires SS_TEST_LOCAL_HOST and SSH on port 22"]
+async fn measure_local_ssh() {
+    let record = SshHostRecord {
+        host: std::env::var("SS_TEST_LOCAL_HOST").unwrap(),
+        id: "probe".into(),
+        port: 22,
+        username: String::new(),
+        nickname: None,
+        auth: store::SshAuthRecord::Agent,
+        allow_legacy_mac: false,
+        endpoints: vec![],
+    };
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let checker = TrustAndRecordChecker { seen: seen.clone() };
+    let start = std::time::Instant::now();
+    // Key exchange only. Never authenticate or persist a fingerprint.
+    let handle = tokio::time::timeout(CONNECT_TIMEOUT, connect_ssh(&record, checker))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(seen.lock().unwrap().is_some());
+    println!("SSH key exchange {:?}", start.elapsed());
+    let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "").await;
+}
+
 // ===== 连接与认证 =====
 
 pub(crate) async fn connect_and_auth(
@@ -246,13 +280,12 @@ pub(crate) async fn connect_and_auth(
 ) -> Result<Handle<HostKeyChecker>, SshOpenError> {
     let classified = Arc::new(std::sync::Mutex::new(None));
     let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let config = client_config(record);
         let checker = HostKeyChecker {
             host: record.host.clone(),
             port: record.port,
             classified: Arc::clone(&classified),
         };
-        let mut handle = client::connect(config, (record.host.as_str(), record.port), checker)
+        let mut handle = connect_ssh(record, checker)
             .await
             .map_err(|error| {
                 let hint = match &error {

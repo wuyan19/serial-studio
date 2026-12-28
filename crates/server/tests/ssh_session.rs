@@ -1050,3 +1050,33 @@ async fn ws_ssh_test_preserves_confirmation_errors_without_opening_channels() {
     ws.close(None).await.unwrap();
     ssh_server.abort();
 }
+
+#[tokio::test]
+async fn ws_resolves_registered_ssh_hosts_only() {
+    ensure_test_config_dir();
+    let (url, manager) = boot_ws().await;
+    manager.update_registry(vec![record("probe", "localhost", 22)]);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    for id in ["probe", "localhost"] {
+        let request = serde_json::json!({
+            "action": "ssh_resolve", "host_id": id, "request_id": id
+        });
+        ws.send(Message::Text(request.to_string())).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if value["type"] == "ssh_resolved" {
+                    return value;
+                }
+            }
+            panic!("missing resolution reply");
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply["request_id"], id);
+        let ips = reply["ips"].as_array().unwrap();
+        assert_eq!(ips.is_empty(), id != "probe");
+        assert!(ips.iter().all(|ip| ip == "127.0.0.1" || ip == "::1"));
+    }
+    ws.close(None).await.unwrap();
+}

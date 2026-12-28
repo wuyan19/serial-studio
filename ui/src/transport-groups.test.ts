@@ -50,6 +50,18 @@ describe("shared configuration transports", () => {
     return { transport, socket };
   }
 
+  it("matches concurrent SSH lookups by request and sends only registered IDs", async () => {
+    const { transport, socket } = remote();
+    const first = transport.resolveDevice("a", true);
+    const second = transport.resolveDevice("b", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.sent[0]).toEqual({ action: "ssh_resolve", host_id: "a", request_id: "1" });
+    socket.receive({ type: "ssh_resolved", request_id: "2", ips: ["::1"] });
+    socket.receive({ type: "ssh_resolved", request_id: "1", ips: ["192.0.2.1"] });
+    await expect(first).resolves.toEqual(["192.0.2.1"]);
+    await expect(second).resolves.toEqual(["::1"]);
+  });
+
   it("rejects SSH opens interrupted during WebSocket handshake and allows retry", async () => {
     const transport = new RemoteTransport("127.0.0.1", 18700, "remote");
     transports.push(transport);

@@ -429,7 +429,7 @@ export function RemoteDialog({ input, onChange, onConfirm, onCancel, existing, a
         </h3>
         <div className="dialog__sub">连接远程 Serial Studio 服务</div>
         <ConfigRow label="地址">
-          <input autoFocus value={input.host} onChange={(e) => onChange({ ...input, host: e.target.value })} placeholder="192.168.1.50" className="field" autoCapitalize="off" autoComplete="off" spellCheck={false} />
+          <input autoFocus value={input.host} onChange={(e) => onChange({ ...input, host: e.target.value })} placeholder="IP 或域名，如 server.local" className="field" autoCapitalize="off" autoComplete="off" spellCheck={false} />
         </ConfigRow>
         <ConfigRow label="端口">
           <input type="number" min={1} max={65535} value={input.port || ""} onChange={(e) => onChange({ ...input, port: Number(e.target.value) })} className="field" autoCapitalize="off" autoComplete="off" spellCheck={false} />
@@ -899,7 +899,7 @@ function SshHostForm({
             onFocus={duplicate ? (event) => event.currentTarget.select() : undefined}
             value={host}
             onChange={(e) => setHost(e.target.value)}
-            placeholder="192.168.1.100"
+            placeholder="IP 或域名，如 server.local"
             className="field"
             autoCapitalize="off"
             autoComplete="off"

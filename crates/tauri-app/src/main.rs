@@ -557,6 +557,20 @@ async fn set_port_alias(
 
 // ===== SSH 设备管理面（与 WS ssh_* action 同一数据面，本地 IPC 出口） =====
 
+#[tauri::command]
+async fn resolve_device(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    ssh: bool,
+) -> Result<Vec<String>, String> {
+    let host = if ssh {
+        state.ssh.registry_snapshot().into_iter().find(|h| h.id == id).map(|h| h.host)
+    } else {
+        state.devices.device_states().into_iter().find(|d| d.id == id).map(|d| d.host)
+    }.ok_or_else(|| "设备不存在".to_owned())?;
+    ss_server::endpoint::resolved_ips(&host).await
+}
+
 /// SSH 注册表全量。
 #[tauri::command]
 async fn ssh_list(
@@ -1351,6 +1365,7 @@ fn run_gui() {
             set_port_alias,
             ssh_list,
             ssh_save,
+            resolve_device,
             ssh_test,
             ssh_files,
             ssh_trust_host,

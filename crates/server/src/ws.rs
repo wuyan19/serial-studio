@@ -1176,6 +1176,17 @@ async fn handle_client_msg(
                 }
             }
         }
+        ClientMsg::SshResolve { host_id, request_id } => {
+            let host = state.ssh.registry_snapshot().into_iter()
+                .find(|h| h.id == host_id && !host_blocked(state, grant, &host_id));
+            let ips = match host {
+                Some(h) => crate::endpoint::resolved_ips(&h.host).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if grant.current(state) && !host_blocked(state, grant, &host_id) {
+                let _ = out_tx.send(to_json(ServerMsg::SshResolved { request_id, ips })).await;
+            }
+        }
         ClientMsg::SshTest { host_id } => {
             if host_blocked(state, grant, &host_id) {
                 let _ = out_tx.send(to_json(ServerMsg::SshTestResult {

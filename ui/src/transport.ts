@@ -101,6 +101,7 @@ export interface Transport {
   sshSave(hosts: SshHost[]): Promise<void>;
   /** 测试连接（建连+认证+即拆）；结果也经 onSshTestResult 推送。 */
   sshTest(hostId: string): Promise<SshTestResult>;
+  resolveDevice(id: string, ssh: boolean): Promise<string[]>;
   sshFiles(hostId: string, operation: SshFileOperation): Promise<SshFileResult>;
   /** 分配下一个空闲实例名（shell / shell@N，最小空闲）。 */
   sshNextInstance(hostId: string, base: string): Promise<string>;
@@ -276,6 +277,8 @@ export class RemoteTransport extends TransportEventBase implements Transport {
   private scriptSkillController: Controller<string> | null = null;
   /** SSH 管理面在途请求：ssh_list 单槽（快照语义）；test/next 按 host_id 路由（可并发）。 */
   private sshListController: Controller<void> | null = null;
+  private resolutionId = 0;
+  private resolutions = new Map<string, Controller<string[]>>();
   private sshTestControllers = new Map<string, Controller<SshTestResult>>();
   private sshInstanceControllers = new Map<string, Controller<string>>();
   private portGroupsRequests = new Map<string, Controller<PortGroupsSnapshot> & { timer: ReturnType<typeof setTimeout> }>();
@@ -465,6 +468,9 @@ export class RemoteTransport extends TransportEventBase implements Transport {
             this.sshListController = null;
           }
           break;
+        case "ssh_resolved":
+          this.resolutions.get(msg.request_id)?.resolve(msg.ips);
+          break;
         case "ssh_test_result": {
           const r: SshTestResult = { ok: !!msg.ok, message: (msg.message as string) ?? "" };
           if (msg.ssh) r.ssh = msg.ssh as SshOpenError;
@@ -550,6 +556,8 @@ export class RemoteTransport extends TransportEventBase implements Transport {
     this.sshListController = null;
     this.sshTestControllers.forEach((c) => c.reject(err));
     this.sshTestControllers.clear();
+    this.resolutions.forEach((c) => c.reject(err));
+    this.resolutions.clear();
     this.sshInstanceControllers.forEach((c) => c.reject(err));
     this.sshInstanceControllers.clear();
   }
@@ -618,6 +626,19 @@ export class RemoteTransport extends TransportEventBase implements Transport {
   /** 远程形态无需主动拉:服务端 WS 打开即推 Devices 快照(ws.rs 会话入口),设备
    *  上下线再增量推送。此处空实现仅为满足接口——调用方订阅后统一触发一次。 */
   async listDevices() {}
+  async resolveDevice(id: string, ssh: boolean) {
+    if (!ssh) return [];
+    const request_id = String(++this.resolutionId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return new Promise<string[]>((resolve, reject) => {
+      this.resolutions.set(request_id, { resolve, reject });
+      timer = setTimeout(() => reject(new Error("解析超时")), 9000);
+      void this.send(JSON.stringify({ action: "ssh_resolve", host_id: id, request_id })).catch(reject);
+    }).finally(() => {
+      clearTimeout(timer);
+      this.resolutions.delete(request_id);
+    });
+  }
   onPorts(cb: (ports: PortInfo[]) => void) {
     this.handlers.ports.add(cb);
     return () => { this.handlers.ports.delete(cb); };
@@ -754,6 +775,9 @@ export class RemoteTransport extends TransportEventBase implements Transport {
 
 /** IPC 实现（本地模式）：Tauri invoke 命令 + event 监听。绕过 WS，进程内直连。 */
 export class LocalTransport extends TransportEventBase implements Transport {
+  resolveDevice(id: string, ssh: boolean) {
+    return tauriInvoke<string[]>("resolve_device", { id, ssh });
+  }
   readonly devId = "local"; // 接口注释见 Transport.devId
   private unlisten: Array<() => void> = [];
   /** dispose 已发生标记。setupEvents 逐个 `await listen()` 注册(异步),若 dispose
