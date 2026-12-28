@@ -52,7 +52,7 @@ Running scripts can be paused and resumed.
   - **Local** desktop app (IPC, bypasses the network entirely).
   - **Web** — open `http://host:port/` in a browser; the UI is embedded in the binary.
   - **Remote** — connect a desktop window to another machine's Serial Studio.
-- **MCP** — expose ports to LLMs: 12 tools covering I/O, search, status and scripting,
+- **MCP** — expose ports to LLMs: tools covering I/O, search, status and scripting,
   addressable by port name **or** alias; remote-device ports included.
 - **Telnet** — works with classic terminal clients.
 
@@ -151,12 +151,18 @@ Runtime config lives next to the binary:
 
 ## 🤖 MCP
 
-`POST /mcp` speaks JSON-RPC. Twelve tools: 6 basic (`serial_list`, `serial_send`,
-`serial_read`, `serial_status`, `serial_grep`, `serial_clear`), 2 script execution
-(`serial_debug_script` for ad-hoc JS, `serial_run_script` to run a saved script by name —
-both gated by `enable_scripting`), and 4 script library management (`serial_save_script`,
-`serial_get_script`, `serial_list_scripts`, `serial_delete_script` — data-only, not gated).
-The `port` argument accepts a real port name **or** an alias.
+`POST /mcp` speaks JSON-RPC. Use `tools/list` for the current tool set, including port
+ownership, I/O, search, scripting and the script library. The `port` argument accepts a port name or alias.
+
+For SSH, use `port_open` with a registered endpoint. On Windows, configure login and sudo
+credentials in the local desktop SSH editor. Use `auth_actions`, `auth_run` and `auth_status`
+for approved sudo checks, service status and restarts. Never paste passwords into chat, scripts
+or tool arguments. On desktop, **Settings → Password Manager** stores global named credentials for
+local serial, remote public serial over WSS and SSH. Use `credential_list`, `credential_request`,
+`credential_status` and `credential_cancel`. Each password has its own confirmation policy.
+For unverified MCP clients, listing credentials and applying passwords marked for automatic use are separate opt-ins. By default, the list is hidden and each request needs approval.
+Unknown names prompt for one-time input or optional saving. Only use trusted programs and relays. See [credential handling](docs/agent-credentials.md).
+
 Two prompts: `serial_usage_guide` (tool workflow) and `serial_script_guide`
 (scripting API and constraints).
 

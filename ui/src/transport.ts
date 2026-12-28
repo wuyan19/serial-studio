@@ -106,7 +106,7 @@ export interface Transport {
   /** 分配下一个空闲实例名（shell / shell@N，最小空闲）。 */
   sshNextInstance(hostId: string, base: string): Promise<string>;
   /** 信任 SSH 服务器指纹(确认弹窗的"信任并连接"):直连记录即断。返回记录的指纹。 */
-  sshTrustHost(hostId: string): Promise<string>;
+  sshTrustHost(hostId: string, fingerprint: string): Promise<string>;
   /** PTY 尺寸变更（SSH 实例消费；其它端口后端静默成功）。 */
   resize(port: string, cols: number, rows: number): Promise<void>;
   dispose(): void;
@@ -711,6 +711,7 @@ export class RemoteTransport extends TransportEventBase implements Transport {
     await result; // 数据经 onSshHosts 已推;此处等回执防"发送即成功"的假完成
   }
   async sshSave(hosts: SshHost[]) {
+    if (hosts.some(h => h.auth.type === "password")) throw new Error("含密码的 SSH 设备请在本机主窗口管理");
     await this.send(JSON.stringify({ action: "ssh_save", hosts }));
     // 成功回执是 ssh_hosts(推送已更新订阅者);失败是 error 消息(经 onError)。
     // 此处不再等回执——save 后 UI 状态由前端持有,推送仅同步其它客户端。
@@ -979,8 +980,18 @@ export class LocalTransport extends TransportEventBase implements Transport {
     this.handlers.sshHosts.forEach((cb) => cb(hosts)); // 推送语义对齐 Remote
   }
   async sshSave(hosts: SshHost[]) {
-    await tauriInvoke("ssh_save", { hosts });
-    this.handlers.sshHosts.forEach((cb) => cb(hosts)); // 成功回推新表(本地权威即所发)
+    const changed = hosts.find(h => h.auth.type === "password" && h.auth.password);
+    let verified: string | undefined;
+    if (changed) {
+      verified = await tauriInvoke<string>("ssh_login_probe", {
+        host: changed.host, port: changed.port, legacy: !!changed.allowLegacyMac,
+      });
+      if (!window.confirm("请核对 SSH 主机指纹后再保存登录密码\n" +
+          changed.username + "@" + changed.host + ":" + changed.port + "\n" + verified +
+          "\n允许有端点访问权的客户端使用此登录。")) throw new Error("已取消凭据绑定");
+    }
+    await tauriInvoke("ssh_save", { hosts, verified });
+    await this.sshList();
   }
   async sshTest(hostId: string) {
     const [ok, message, ssh] = await tauriInvoke<[boolean, string, SshOpenError?]>("ssh_test", { hostId });
@@ -994,8 +1005,8 @@ export class LocalTransport extends TransportEventBase implements Transport {
     if (this.disposed) throw new Error("transport disposed");
     return tauriInvoke<SshFileResult>("ssh_files", { hostId, operation });
   }
-  async sshTrustHost(hostId: string) {
-    return tauriInvoke<string>("ssh_trust_host", { hostId });
+  async sshTrustHost(hostId: string, fingerprint: string) {
+    return tauriInvoke<string>("ssh_trust_host", { hostId, fingerprint });
   }
   async resize(port: string, cols: number, rows: number) {
     await tauriInvoke("resize_port", { port, cols, rows });

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Serial Studio 设备访问域：SSH/远端设备/寻址/端口视图/设备存储"
 
 [dependencies]
+ss-credentials.workspace = true
 ss-core = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -23,3 +24,5 @@ hex = "0.4"
 if-addrs = "0.15"
 socket2 = "0.6"
 simple-dns = "0.13.1"
+sha2 = "0.10"
+zeroize = "1"

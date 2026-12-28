@@ -361,7 +361,7 @@ export function PortsPanel({
       />
       {!collapsed && <div className="connection-tree__children">
         {visibleRows.length ? visibleRows.map((row) => row.kind === "ssh" ? renderSsh(row, scope, rowIds) : renderSerial(group, row.port, false, scope, rowIds)) :
-          (dev?.securePort || dev?.verifyHttp) && group.online !== true && onVerifyRemote ? <button className="btn" onClick={() => onVerifyRemote(dev)}>输入验证码</button> :
+          ((dev?.securePort && !dev.tlsOnly) || dev?.verifyHttp) && group.online !== true && onVerifyRemote ? <button className="btn" onClick={() => onVerifyRemote(dev)}>输入验证码</button> :
           <p className="sidebar__empty">{group.online === false ? "未连接" : group.online === undefined && group.devId !== "local" ? "连接中…" : "无可用端口"}</p>}
       </div>}
     </div>;

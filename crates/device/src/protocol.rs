@@ -4,7 +4,7 @@
 //! 既有纪律不变(改这里必须看那边)。
 //!
 //! 数据帧(Binary,仅 server→client 方向):`[port_len:u8][port UTF-8][data]`;
-//! client→server 的写必须走 JSON write action。
+//! 普通写入使用 JSON write。WSS 敏感输入用独立的 SSB1 / SSI1 / SSX1 二进制帧。
 
 use serde::{Deserialize, Serialize};
 use ss_core::SerialConfig;
@@ -59,6 +59,8 @@ pub enum ServerMsg {
     /// `req` = 请求关联 id(回带客户端 Open 的 req):新↔新按 req 精确配对回执,
     /// 防同端口 close/write 回执误配在途 open;缺省 = 旧版服务端(按端口路由兜底)。
     Acquired {
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        sensitive_v1:Option<u64>,
         port: String,
         opened: bool,
         config: SerialConfig,

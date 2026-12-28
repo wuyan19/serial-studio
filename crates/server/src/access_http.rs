@@ -36,7 +36,7 @@ fn session_cookie(state: &AppState, secure: bool, value: &str, extra: &str) -> S
 pub(crate) struct Grant {
     pub(crate) token: Option<String>,
     pub(crate) revision: u64,
-    secure: bool,
+    pub(crate) secure: bool,
 }
 
 impl Grant {
@@ -274,6 +274,12 @@ pub(crate) async fn mcp_guard(
     let revision = *policy.borrow_and_update();
     if state.access.blocked_all() {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if req.extensions().get::<SecureTransport>().is_some() && req.headers().contains_key(header::AUTHORIZATION) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, req.headers()[header::AUTHORIZATION].clone());
+        let grant = Grant::new(&state, true, &headers);
+        req.extensions_mut().insert(grant);
     }
     req.extensions_mut()
         .insert(crate::mcp_http::PolicyRevision(revision));

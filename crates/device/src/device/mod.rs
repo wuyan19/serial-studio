@@ -28,7 +28,11 @@ pub(crate) enum DeviceCommand {
         port: String,
         config: SerialConfig,
         /// Ok 载荷 = 服务端实际打开的远端线名(Acquired.resolved;登记 IO 用真名)
-        reply: std::sync::mpsc::Sender<Result<String, String>>,
+        reply: std::sync::mpsc::Sender<Result<(String,Option<u64>), String>>,
+    },
+    Sensitive {
+        kind:[u8;4], ticket:uuid::Uuid, port:String, instance:u64, data: zeroize::Zeroizing<Vec<u8>>,
+        reply:std::sync::mpsc::Sender<std::io::Result<()>>,
     },
     Write {
         port: String,
@@ -42,7 +46,7 @@ pub(crate) enum DeviceCommand {
         port: String,
         alias: Option<String>,
         /// Ok 载荷(解析后线名)对别名设置无意义,调用方只看成败
-        reply: std::sync::mpsc::Sender<Result<String, String>>,
+        reply: std::sync::mpsc::Sender<Result<(String,Option<u64>), String>>,
     },
     /// 重拉远端端口列表(远端 MetaChanged/事件到达时触发;结果经 Ports 消息
     /// 更新缓存并 diff 决定是否通知本地——**不直接扇出**,防自连回授环)。
@@ -455,6 +459,7 @@ fn same_address(a: &RemoteDevice, b: &RemoteDevice) -> bool {
     a.host == b.host
         && a.port == b.port
         && a.secure_port == b.secure_port
+        && a.tls_only == b.tls_only
         && a.verify_http == b.verify_http
 }
 
@@ -488,6 +493,7 @@ mod tests {
     fn dev(id: &str, nickname: Option<&str>) -> RemoteDevice {
         RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: id.into(),
             host: "192.0.2.1".into(),

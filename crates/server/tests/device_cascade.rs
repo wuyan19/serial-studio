@@ -163,6 +163,7 @@ async fn explicit_http_verification_is_local_only_and_requires_server_opt_in() {
         host: addr.ip().to_string(),
         port: addr.port(),
         secure_port: None,
+        tls_only: false,
         verify_http: true,
         nickname: None,
     };
@@ -208,6 +209,7 @@ async fn explicit_http_verification_is_local_only_and_requires_server_opt_in() {
     assert!(!devices.contains(&remote.id));
 
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        tls_only: false,
         verify_http: false,
         ..remote.clone()
     }]);
@@ -258,6 +260,7 @@ async fn cascade_open_write_echo() {
     // A 注册 B 并启动设备连接池
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -357,6 +360,7 @@ async fn cascade_device_offline_keeps_holders() {
 
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -410,6 +414,7 @@ async fn cascade_force_close_kicks_without_device_flap() {
 
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -574,6 +579,7 @@ async fn self_connection_mirror_no_echo() {
 
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-me".into(),
         host: "127.0.0.1".into(),
@@ -653,6 +659,7 @@ async fn self_connection_no_meta_storm() {
     let port_num = a.addr.parse::<std::net::SocketAddr>().unwrap().port();
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-me".into(),
         host: "127.0.0.1".into(),
@@ -696,6 +703,7 @@ async fn disconnect_releases_remote_ownership() {
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -747,6 +755,7 @@ async fn cascade_set_alias_routes_reply() {
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -911,6 +920,7 @@ async fn legacy_peer_local_prefixed_wire_names() {
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -1072,6 +1082,7 @@ async fn alias_suffix_open_registers_resolved_name() {
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -1215,6 +1226,7 @@ async fn mutual_registration_list_no_proliferation() {
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -1379,6 +1391,7 @@ async fn cascade_three_level_real_hub_list_and_open() {
     let b = boot(false).await;
     b.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-c".into(),
         host: "127.0.0.1".into(),
@@ -1391,6 +1404,7 @@ async fn cascade_three_level_real_hub_list_and_open() {
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -1481,6 +1495,7 @@ async fn cascade_disconnected_propagates_per_port() {
     let b = boot(false).await;
     b.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-c".into(),
         host: "127.0.0.1".into(),
@@ -1492,6 +1507,7 @@ async fn cascade_disconnected_propagates_per_port() {
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -1652,6 +1668,7 @@ async fn three_level_cascade_routes_end_to_end() {
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -1722,6 +1739,7 @@ async fn learned_id_adopts_placeholder() {
     let a = boot_as(false, "inst-a").await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "ph-b".into(),
         host: "127.0.0.1".into(),
@@ -1791,6 +1809,7 @@ async fn mutual_registration_no_ghost_with_identity() {
     // 互注册(占位 id,学习后各自替换为对方实例 id)
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "ph-b".into(),
         host: "127.0.0.1".into(),
@@ -1799,6 +1818,7 @@ async fn mutual_registration_no_ghost_with_identity() {
     }]);
     b.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "ph-a".into(),
         host: "127.0.0.1".into(),
@@ -1870,6 +1890,7 @@ async fn duplicate_device_conflict_keeps_placeholder() {
     a.devices.update_registry(&[
         ss_core::RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: "ph1".into(),
             host: "127.0.0.1".into(),
@@ -1878,6 +1899,7 @@ async fn duplicate_device_conflict_keeps_placeholder() {
         },
         ss_core::RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: "ph2".into(),
             host: "127.0.0.1".into(),
@@ -1925,6 +1947,7 @@ async fn runtime_add_connects_without_manual_reconnect() {
     a.devices.start();
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-b".into(),
         host: "127.0.0.1".into(),
@@ -1964,6 +1987,7 @@ async fn first_connect_failure_announces_then_self_heals() {
     a.devices.start();
     a.devices.update_registry(&[ss_core::RemoteDevice {
         secure_port: None,
+        tls_only: false,
         verify_http: false,
         id: "dev-late".into(),
         host: "127.0.0.1".into(),

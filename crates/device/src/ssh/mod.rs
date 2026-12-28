@@ -18,6 +18,9 @@ pub mod files;
 pub mod port_io;
 pub mod session;
 pub mod store;
+pub mod vault;
+pub mod managed;
+pub mod privileged;
 
 pub use session::auth_label as auth_label_of;
 pub use store::{SshAuthRecord, SshEndpointRecord, SshHostRecord};
@@ -125,7 +128,7 @@ impl SshManager {
         Self {
             files: Default::default(),
             registry: Mutex::new(
-                store::load()
+                managed::load()
                     .into_iter()
                     .map(store::ensure_default_endpoints)
                     .collect(),
@@ -297,12 +300,15 @@ impl SshManager {
         let trimmed = alias
             .filter(|a| !a.trim().is_empty())
             .map(|a| a.trim().to_string());
+        let _edit=managed::EDIT.lock().unwrap();
         // 先试端点(注册表)
         {
             let mut list = self.registry.lock().unwrap().clone();
             if let Some(rec) = list.iter_mut().find(|r| r.id == host_id) {
                 if let Some(ep) = rec.endpoints.iter_mut().find(|e| e.name == name) {
                     ep.alias = trimmed.clone();
+                    if list.iter().any(|r|matches!(r.auth,SshAuthRecord::Password{..})){return Err("请先迁移 SSH 登录密码".into())}
+                    store::validate_file()?;
                     store::save(&list)?;
                     *self.registry.lock().unwrap() = list;
                     return Ok(true);
@@ -445,12 +451,16 @@ impl SshManager {
         }
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pin = match &record.auth {
+            SshAuthRecord::Credential { fingerprint, .. } => Some(fingerprint.clone()),
+            _ => store::known_fingerprint(&record.host,record.port),
+        };
         let session = Arc::new(SshSession {
             cmd_tx: cmd_tx.clone(),
             dead: Arc::clone(&dead),
         });
         let rt = tokio::runtime::Handle::current();
-        rt.spawn(run_session(record.clone(), cmd_rx, dead));
+        rt.spawn(run_session(record.clone(), pin, cmd_rx, dead));
         sessions.push((record.id.clone(), Arc::clone(&session)));
         session
     }

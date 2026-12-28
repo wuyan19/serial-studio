@@ -134,6 +134,15 @@ export function IconSliders({ className }: IconProps) {
 }
 
 /** Server stack — the 服务 settings category (listen / connection config). */
+export function IconKey({ className }: IconProps) {
+  return (
+    <svg className={className} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="16" cy="8" r="5" />
+      <path d="M12.5 11.5 3 21m3-3 3 3m0-6 2 2" />
+    </svg>
+  );
+}
+
 export function IconLock({ className }: IconProps) {
   return (
     <svg className={className} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

@@ -5494,10 +5494,23 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "ss-credentials",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
  "windows-registry",
+ "zeroize",
+]
+
+[[package]]
+name = "ss-credentials"
+version = "0.25.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -5513,14 +5526,17 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "simple-dns",
  "socket2",
  "ss-core",
+ "ss-credentials",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.21.0",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -5547,6 +5563,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ss-core",
+ "ss-credentials",
  "ss-device",
  "tokio",
  "tokio-rustls",
@@ -5554,6 +5571,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

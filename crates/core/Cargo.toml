@@ -6,6 +6,7 @@ license.workspace = true
 description = "Serial Studio 核心库：多串口管理引擎"
 
 [dependencies]
+ss-credentials.workspace = true
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -14,6 +15,7 @@ tracing = { workspace = true }
 serialport = { workspace = true }
 bytes = { workspace = true }
 regex = "1"
+zeroize = "1"
 
 # 脚本引擎:rquickjs 绑定 QuickJS,futures feature 启用 AsyncRuntime/promise-as-future。
 # rquickjs 无 tokio feature——async 由 Rust futures 驱动,在 tokio runtime 上 await 时 tokio 原语才生效。

@@ -67,6 +67,7 @@ pub(crate) async fn connect_device(
         format!("{host}:{port}")
     };
     let secure = dev.secure_port.is_some();
+    if dev.tls_only && (!secure || dev.verify_http){return Err("WSS 配置无效".into())}
     let requires_verification = dev.requires_verification();
     if requires_verification && token.is_none() && !verify {
         return Err("远程设备需要验证码".into());
@@ -140,6 +141,7 @@ async fn measure_local_ws() {
         id: "probe".into(),
         nickname: None,
         secure_port: None,
+        tls_only: false,
         verify_http: false,
     };
     let start = std::time::Instant::now();
@@ -214,7 +216,7 @@ pub(crate) enum PendingReply {
     Result {
         port: String,
         req: u64,
-        reply: std::sync::mpsc::Sender<Result<String, String>>,
+        reply: std::sync::mpsc::Sender<Result<(String,Option<u64>), String>>,
     },
     Write {
         port: String,
@@ -352,7 +354,7 @@ impl DeviceClient {
                 detail: None,
             });
         }
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<(String,Option<u64>), String>>();
         self.inner
             .cmd_tx
             .send(DeviceCommand::Open {
@@ -366,7 +368,7 @@ impl DeviceClient {
                 detail: None,
             })?;
         match reply_rx.recv_timeout(RPC_TIMEOUT) {
-            Ok(Ok(wire)) => {
+            Ok(Ok((wire,instance))) => {
                 // 以服务端实际打开的线名登记(Acquired.resolved):别名后缀寻址时
                 // 远端 map 键 ≠ 请求串,数据帧按远端 map 键出站——登记键必须一致。
                 let shared = Arc::new(RemoteSharedIo::new(read_timeout_of(config)));
@@ -378,6 +380,7 @@ impl DeviceClient {
                     self.inner.cmd_tx.clone(),
                     Arc::clone(&self.inner),
                     wire,
+                    instance,
                 )))
             }
             Ok(Err(msg)) => Err(SerialError::OpenFailed {
@@ -403,7 +406,7 @@ impl DeviceClient {
         if !self.online() {
             return Err(format!("设备 {} 未连接", self.inner.dev.id));
         }
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<(String,Option<u64>), String>>();
         self.inner
             .cmd_tx
             .send(DeviceCommand::SetAlias {
@@ -782,6 +785,7 @@ impl DeviceClient {
                 }
             }
             ServerMsg::Acquired {
+                sensitive_v1,
                 port,
                 resolved,
                 req,
@@ -792,7 +796,7 @@ impl DeviceClient {
                 // 即真名)
                 let wire = normalize_wire(&port);
                 let payload = resolved.unwrap_or_else(|| wire.clone());
-                self.route_result(req, &wire, Ok(payload))
+                self.route_result(req, &wire, Ok((payload,sensitive_v1)))
             }
             ServerMsg::Ok {
                 message: _,
@@ -803,7 +807,7 @@ impl DeviceClient {
                     let wire = normalize_wire(&port);
                     self.route_write(req, &wire, Ok(()));
                     let payload = wire.clone();
-                    self.route_result(req, &wire, Ok(payload));
+                    self.route_result(req, &wire, Ok((payload,None)));
                 }
                 None => {
                     // 旧版服务端:写/别名/close 的成功回执都无 port。close 无在途
@@ -904,7 +908,7 @@ impl DeviceClient {
     }
 
     /// Result 回执路由:带 req 按请求精确配对;None(旧版服务端)按端口兜底。
-    fn route_result(&self, req: Option<u64>, port: &str, result: Result<String, String>) {
+    fn route_result(&self, req: Option<u64>, port: &str, result: Result<(String,Option<u64>), String>) {
         let mut pending = self.inner.pending.lock().unwrap();
         let idx = match req {
             Some(r) => pending
@@ -959,7 +963,7 @@ impl DeviceClient {
                 PendingReply::Result { reply, .. } => {
                     // 载荷(解析后线名)对旧版 set_alias 无意义;open 不走此路径
                     // (Acquired.port 恒有),空串不会被当作登记名使用
-                    let _ = reply.send(Ok(String::new()));
+                    let _ = reply.send(Ok((String::new(),None)));
                 }
             }
         }
@@ -1035,6 +1039,21 @@ async fn handle_command(
                 },
             )
             .await
+        }
+        DeviceCommand::Sensitive{kind,ticket,port,instance,data,reply}=>{
+            if inner.dev.secure_port.is_none() || port.len()>1024 {return Ok(())}
+            let req=inner.next_req.fetch_add(1,Ordering::Relaxed);
+            let mut frame=Vec::with_capacity(38+port.len()+data.len());
+            frame.extend_from_slice(&kind);
+            frame.extend_from_slice(&req.to_be_bytes());
+            frame.extend_from_slice(&instance.to_be_bytes());
+            frame.extend_from_slice(ticket.as_bytes());
+            frame.extend_from_slice(&(port.len() as u16).to_be_bytes());
+            frame.extend_from_slice(port.as_bytes());
+            frame.extend_from_slice(&data);
+            inner.pending.lock().unwrap().push(PendingReply::Write{port,req,reply});
+            tokio::time::timeout(SEND_TIMEOUT,sink.lock().await.send(Message::Binary(frame))).await
+                .unwrap_or(Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed))
         }
         DeviceCommand::Write { port, data, reply } => {
             let req = inner.next_req.fetch_add(1, Ordering::Relaxed);

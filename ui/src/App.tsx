@@ -104,6 +104,7 @@ import {
   PORT_LIST_VIEW_KEY, loadPortListView, MacroRow, NamedLibraryPanel, PortsPanel,
   ScriptRow, type PortGroupView, type PortListView,
 } from "./components/sidebar";
+import { Approvals } from "./components/credentials";
 import { SshFileWorkspace } from "./components/ssh-file-workspace";
 import { TitleBar } from "./components/titlebar";
 import { ContextMenu, type ContextMenuItem } from "./components/context-menu";
@@ -272,7 +273,7 @@ export default function App() {
   const [remotesReady, setRemotesReady] = useState(!isLocal);
   const [shareOpen, setShareOpen] = useState(false);
   const [sharedDevice, setSharedDevice] = useState<DeviceShareAddress | null>(null);
-  const [remoteInput, setRemoteInput] = useState<{ host: string; port: number; nickname: string; securePort?: number; verifyHttp?: boolean }>({ host: "", port: 18700, nickname: "" });
+  const [remoteInput, setRemoteInput] = useState<{ host: string; port: number; nickname: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean }>({ host: "", port: 18700, nickname: "" });
   /** 设备详情弹窗：存 id 而非设备快照——App 侧按 id 实时查找注入，改名/状态变化即时刷新。 */
   /** 通用设备详情弹窗目标(remote/ssh 按 id 实时查本地注册表;meta = 级联补充卡,
    *  按 device.id 从端口行实时查元数据;local = 本机)。 */
@@ -1732,17 +1733,17 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     } catch { libError("无法打开目标设备的验证页面"); }
   };
 
-  const addRemoteDevice = (input: { host: string; port: number; nickname?: string; securePort?: number; verifyHttp?: boolean }) => {
+  const addRemoteDevice = (input: { host: string; port: number; nickname?: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean }) => {
     const host = input.host.trim();
     if (!host) return false;
     if (remotes.some((r) => r.host === host && r.port === input.port)) return false;
     const id = crypto.randomUUID();
-    const dev: RemoteDevice = { id, host, port: input.port, nickname: input.nickname?.trim() || undefined, securePort: input.securePort, verifyHttp: input.verifyHttp };
+    const dev: RemoteDevice = { id, host, port: input.port, nickname: input.nickname?.trim() || undefined, securePort: input.securePort, tlsOnly: input.tlsOnly, verifyHttp: input.verifyHttp };
     // 持久化在 updater 外调(StrictMode 双跑 updater,副作用内嵌会双发 save_remotes);
     // 重复地址已在上面拦截,这里基于当前闭包 remotes 计算即无并发风险。
     setRemotes((prev) => [...prev, dev]);
     if (isLocal) {
-      if (dev.securePort !== undefined || dev.verifyHttp) {
+      if ((dev.securePort !== undefined && !dev.tlsOnly) || dev.verifyHttp) {
         void tauriInvoke("save_remotes", { remotes: [...remotes, dev] }).then(() => setRemoteAccess(dev)).catch((error) => {
           setRemotes((current) => current.filter((item) => item.id !== dev.id));
           libError(`保存远程设备失败：${String(error)}`);
@@ -1827,7 +1828,6 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     const next = isNew
       ? [...sshHosts, { ...host, id: crypto.randomUUID() }]
       : sshHosts.map((h) => (h.id === host.id ? host : h));
-    setSshHosts(next);
     try {
       await transport.sshSave(next);
       return true;
@@ -1931,7 +1931,9 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     const transport = cmdTransport();
     if (!transport) { libError("连接不可用，请先连接服务"); return; }
     try {
-      await transport.sshTrustHost(host.id);
+      const error = issue.error;
+      if (error.kind !== "host_key_unknown" && error.kind !== "host_key_changed") return;
+      await transport.sshTrustHost(host.id, error.kind === "host_key_unknown" ? error.fingerprint : error.received);
     } catch (e) {
       libError(`信任指纹失败：${String(e)}`);
       return;
@@ -1954,7 +1956,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
   /** 手动重连。桌面:后端删旧连接建新(device_connect);远程窗口/Web:前端重建 transport。 */
   const reconnectRemote = (dev: RemoteDevice) => {
     if (isLocal) {
-      if (dev.securePort !== undefined || dev.verifyHttp) { setRemoteAccess(dev); return; }
+      if ((dev.securePort !== undefined && !dev.tlsOnly) || dev.verifyHttp) { setRemoteAccess(dev); return; }
       void tauriInvoke("device_connect", { devId: dev.id }).catch((e) => libError(String(e)));
       return;
     }
@@ -3003,6 +3005,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
         };
         return <PortDetailDialog info={info} onClose={() => setPortDetail(null)} />;
       })()}
+      {isLocal && <Approvals />}
       {sshManagerOpen && !readOnlySsh && (
         <SshManagerDialog
           hosts={sshHosts}

@@ -177,7 +177,25 @@ impl ServerHandler for McpService {
         let session = self.token.get_or_init(|| header.to_owned());
         let arguments = request.arguments.map(Value::Object).unwrap_or(json!({}));
         let params = json!({ "name": request.name, "arguments": arguments });
-        let call = crate::mcp::handle_tools_call(&params, Some(session), &self.state);
+        let grant = parts.extensions.get::<crate::access_http::Grant>().cloned();
+        let local = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().is_loopback())
+            && !parts.headers.contains_key(axum::http::header::ORIGIN);
+        if matches!(
+            request.name.as_ref(),
+            "credential_request" | "credential_list" | "credential_cancel" | "credential_status"
+        ) && !crate::access_http::origin_allowed(
+            &parts.headers,
+            parts
+                .extensions
+                .get::<crate::access_http::SecureTransport>()
+                .is_some(),
+        ) {
+            return Err(McpError::invalid_request("不允许跨站访问密码管理", None));
+        }
+        let call = crate::mcp::call_with_grant(&params, Some(session), &self.state, grant, local);
         tokio::pin!(call);
         let value = tokio::select! {
             biased;

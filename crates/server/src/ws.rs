@@ -1,6 +1,6 @@
 //! WebSocket 协议适配层:axum WS 会话 ↔ SerialManager/EventBus 的接线。
 //! 消息词典与编解码单一定义在 `crate::protocol`(勿在此另写副本);数据帧
-//! `[port_len:u8][port UTF-8][data]` 仅 server→client,上行写走 JSON write action。
+//! `[port_len:u8][port UTF-8][data]` 用于 server→client。普通写入使用 JSON，敏感输入使用 TLS 专用二进制帧。
 //!
 //! 会话与占有权：每条 WS 连接绑定一个 SessionId；open→acquire、close→release。
 //! 断连时 release_all 释放本会话持有的全部端口（末位口才拆毁），杜绝泄漏。
@@ -255,13 +255,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     });
 
     // 主循环：client 命令 + 输出发送
+    let reservations=Reservations::default();
     let mut commands = tokio::task::JoinSet::new();
     let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         if !grant.current(&state) { break; }
         tokio::select! {
             _ = access_changes.changed() => {},
-            _ = expiry.tick() => {},
+            _ = expiry.tick() => {reservations.lock().unwrap().retain(|_,r|r.created.elapsed().as_secs()<125);},
             _ = commands.join_next(), if !commands.is_empty() => {},
             msg = ws_rx.next() => {
                 match msg {
@@ -274,6 +275,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
                         if commands.len() >= 64 { break; }
                         commands.spawn(async move {
                             handle_client_msg(&text, &state, &out_tx, session, &grant, show_locked).await;
+                        });
+                    }
+                    Some(Ok(Message::Binary(frame))) if grant.secure && matches!(frame.get(..4),Some(b"SSI1"|b"SSB1"|b"SSX1")) => {
+                        let reservations=reservations.clone();
+                        if commands.len()>=64{break}
+                        let (state,out,grant)=(state.clone(),out_tx.clone(),grant.clone());
+                        commands.spawn(async move{
+                            sensitive_frame(zeroize::Zeroizing::new(frame),&state,&out,session,&grant,reservations).await;
                         });
                     }
                     Some(Ok(Message::Binary(_))) => {
@@ -598,6 +607,7 @@ async fn handle_client_msg(
                             opened: true,
                             config,
                             holders,
+                            sensitive_v1: if grant.secure { state.manager.held_instance(&resolved,session).await }else{None},
                             resolved: Some(resolved),
                             req,
                         }))
@@ -614,6 +624,7 @@ async fn handle_client_msg(
                             opened: false,
                             config,
                             holders,
+                            sensitive_v1: if grant.secure { state.manager.held_instance(&resolved,session).await }else{None},
                             resolved: Some(resolved),
                             req,
                         }))
@@ -1130,13 +1141,13 @@ async fn handle_client_msg(
             let _ = out_tx.send(to_json(ServerMsg::Pong)).await;
         }
         ClientMsg::SshList => {
-            let hosts = state.ssh.registry_snapshot().into_iter().filter_map(|mut host| {
+            let hosts = crate::ssh::managed::summary(state.ssh.registry_snapshot()).into_iter().filter_map(|mut host| {
                 if host_blocked(state, grant, &host.id) { return None; }
                 if protected {
                     match &mut host.auth {
                         crate::ssh::SshAuthRecord::Password { password } => password.clear(),
                         crate::ssh::SshAuthRecord::Key { key_path } => key_path.clear(),
-                        crate::ssh::SshAuthRecord::Agent => {}
+                        crate::ssh::SshAuthRecord::Agent | crate::ssh::SshAuthRecord::Credential{..} => {}
                     }
                 }
                 Some(host)
@@ -1153,14 +1164,12 @@ async fn handle_client_msg(
                 return;
             }
             // 全量覆盖:先落盘(失败即不动内存)再同步会话池,成功后广播列表刷新
-            match crate::ssh::store::save(&hosts).map(|()| {
-                state.ssh.update_registry(hosts);
-            }) {
+            match crate::ssh::managed::save(&state.ssh,hosts,false,None) {
                 Ok(()) => {
                     let _ = state.meta_bus.send(()); // 端点/别名变化 → 客户端重拉列表
                     let _ = out_tx
                         .send(to_json(ServerMsg::SshHosts {
-                            hosts: state.ssh.registry_snapshot(),
+                            hosts: crate::ssh::managed::summary(state.ssh.registry_snapshot()),
                         }))
                         .await;
                 }
@@ -1248,7 +1257,10 @@ async fn handle_client_msg(
                 .await;
         }
         ClientMsg::SshTrustHost { host_id } => {
-            if protected || host_blocked(state, grant, &host_id) {
+            if protected || host_blocked(state, grant, &host_id)
+                || state.ssh.registry_snapshot().iter().any(|r| r.id==host_id &&
+                    (matches!(r.auth,crate::ssh::SshAuthRecord::Credential{..}|crate::ssh::SshAuthRecord::Password{..}) ||
+                    crate::ssh::vault::sudo_configured(r))) {
                 reject_local_only(out_tx).await;
                 return;
             }
@@ -1330,4 +1342,110 @@ async fn reject_local_only(out_tx: &mpsc::Sender<OutFrame>) {
         message: "此操作需要在目标设备本机完成".into(),
         port: None, req: None, ssh: None,
     })).await;
+}
+
+// Opaque tickets are scoped to one TLS connection. An unused reservation
+// releases the physical terminal on cancellation, timeout or disconnect.
+struct Reservation {
+    port: String,
+    instance: u64,
+    revision: u64,
+    terminal: ss_core::isolation::Terminal,
+    created: std::time::Instant,
+}
+type Reservations = Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Reservation>>>;
+
+async fn sensitive_frame(
+    frame: zeroize::Zeroizing<Vec<u8>>,
+    state: &AppState,
+    out: &mpsc::Sender<OutFrame>,
+    session: SessionId,
+    grant: &Grant,
+    reservations: Reservations,
+) {
+    if frame.len() < 39 || frame.len() > 3650 {
+        return;
+    }
+    let req = Some(u64::from_be_bytes(frame[4..12].try_into().unwrap()));
+    let instance = u64::from_be_bytes(frame[12..20].try_into().unwrap());
+    let ticket = uuid::Uuid::from_slice(&frame[20..36]).unwrap();
+    let end = 38 + u16::from_be_bytes(frame[36..38].try_into().unwrap()) as usize;
+    if end > frame.len() {
+        return;
+    }
+    let Ok(port) = std::str::from_utf8(&frame[38..end]) else {
+        return;
+    };
+    let result = async {
+        if !grant.secure || !grant.current(state) || access_http::blocked_port(state, grant, port) {
+            return None;
+        }
+        if frame.starts_with(b"SSB1") {
+            if end != frame.len() || reservations.lock().unwrap().len() >= 32 {
+                return None;
+            }
+            let terminal = state
+                .manager
+                .isolate_for(port, Some((session, instance)))
+                .await?;
+            if !terminal.supported() {
+                return None;
+            }
+            let revision = terminal.preview().0;
+            let mut map = reservations.lock().unwrap();
+            if map.contains_key(&ticket) {
+                return None;
+            }
+            map.insert(
+                ticket,
+                Reservation {
+                    port: port.into(),
+                    instance,
+                    revision,
+                    terminal,
+                    created: std::time::Instant::now(),
+                },
+            );
+            return Some(());
+        }
+        let reserved = reservations.lock().unwrap().remove(&ticket);
+        if frame.starts_with(b"SSX1") {
+            return Some(());
+        }
+        let r = reserved?;
+        if r.port != port
+            || r.instance != instance
+            || state.manager.held_instance(port, session).await != Some(instance)
+        {
+            return None;
+        }
+        let text = std::str::from_utf8(&frame[end..]).ok()?;
+        let raw = text.trim_end_matches(['\r', '\n']);
+        let suffix = &text[raw.len()..];
+        if !matches!(suffix, "" | "\r" | "\n" | "\r\n") {
+            return None;
+        }
+        let input = ss_credentials::SensitiveInput::new(raw.to_owned()).ok()?;
+        if !grant.current(state) || !r.terminal.submit(r.revision, input, !suffix.is_empty()) {
+            return None;
+        }
+        (r.terminal.wait().await == "applied").then_some(())
+    }
+    .await;
+    let port = Some(port.to_owned());
+    let msg = if result.is_some() {
+        ServerMsg::Ok {
+            port,
+            req,
+            message: "ok".into(),
+        }
+    } else {
+        ServerMsg::Error {
+            port,
+            req,
+            message: "敏感输入未完成".into(),
+            ssh: None,
+        }
+    };
+    let _ = out.send(to_json(msg)).await;
 }

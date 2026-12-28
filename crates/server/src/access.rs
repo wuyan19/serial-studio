@@ -300,6 +300,8 @@ fn codes_equal(expected: &str, given: &str) -> bool {
 }
 
 pub struct AccessControl {
+    pub(crate) interactive: crate::interactive::Broker,
+    pub(crate) broker: crate::auth::Broker,
     state: Mutex<Runtime>,
     changes: watch::Sender<u64>,
     storage: PolicyStorage,
@@ -320,6 +322,8 @@ impl Default for AccessControl {
 impl AccessControl {
     fn new(config: AccessConfig, storage: PolicyStorage) -> Self {
         Self {
+            interactive: Default::default(),
+            broker: Default::default(),
             state: Mutex::new(Runtime::new(config)),
             changes: watch::channel(0).0,
             storage,

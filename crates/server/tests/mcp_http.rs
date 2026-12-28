@@ -10,10 +10,10 @@ use ss_server::{create_router, AppState};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-
-const ACCEPT: &str = "Accept: application/json, text/event-stream";
+use tokio::net::TcpListener;
+#[path = "common/mcp_client.rs"]
+mod mcp_client;
+use mcp_client::*;
 
 #[derive(Clone)]
 struct NoPort;
@@ -90,43 +90,6 @@ async fn server() -> (SocketAddr, AppState) {
     (addr, state)
 }
 
-/// POST /mcp，Connection: close 保证读到响应尾。返回（状态行，头区，体）。
-async fn post_mcp(
-    addr: SocketAddr,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> (String, String, Vec<u8>) {
-    request_mcp("POST", addr, headers, body).await
-}
-
-async fn request_mcp(
-    method: &str,
-    addr: SocketAddr,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> (String, String, Vec<u8>) {
-    let mut req = format!(
-        "{method} /mcp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\n{ACCEPT}\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    req.push_str(body);
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let pos = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
-    let body = raw[pos + 4..].to_vec();
-    let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap().to_string();
-    let headers = lines.map(str::to_string).collect::<Vec<_>>().join("\r\n");
-    (status, headers, body)
-}
-
 async fn check_session_cleanup(delete: bool) {
     use tokio::time::{self, Duration};
     let (addr, state) = server().await;
@@ -179,48 +142,6 @@ async fn delete_releases_session_ports() {
 #[tokio::test]
 async fn idle_timeout_releases_session_ports() {
     check_session_cleanup(false).await;
-}
-
-/// 提取 SSE 体里全部 data 事件并解析为 JSON（跳过 retry priming/keep-alive 注释）。
-fn sse_messages(body: &[u8]) -> Vec<Value> {
-    String::from_utf8_lossy(body)
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim_start)
-        .filter(|data| !data.is_empty())
-        .map(|data| serde_json::from_str(data).unwrap_or(Value::Null))
-        .collect()
-}
-
-/// SSE 体里的第一条 JSON-RPC 消息（请求响应单事件流）。
-fn first_message(body: &[u8]) -> Value {
-    sse_messages(body)
-        .into_iter()
-        .next()
-        .expect("SSE 体应含 data 事件")
-}
-
-/// 完整握手：initialize → 返回（会话头值）。initialize 响应本身各断言在用例内做。
-async fn initialize(addr: SocketAddr) -> (String, String, Vec<u8>) {
-    post_mcp(
-        addr,
-        &[],
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mcp-http-test","version":"0"}}}"#,
-    )
-    .await
-}
-
-/// 从 initialize 响应头区提取 Mcp-Session-Id。
-fn session_id_of(headers: &str) -> String {
-    headers
-        .lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.trim()
-                .eq_ignore_ascii_case("mcp-session-id")
-                .then(|| value.trim().to_string())
-        })
-        .expect("initialize 应回签 Mcp-Session-Id")
 }
 
 /// notifications/initialized（无 id）→ 202 Accepted 空体（迁移前后的共同契约：
@@ -447,4 +368,26 @@ async fn blocked_all_gets_403() {
         .unwrap();
     let (status, _, _) = initialize(addr).await;
     assert!(status.starts_with("HTTP/1.1 403"), "{status}");
+}
+
+#[tokio::test]
+async fn local_http_can_use_broker_without_exposing_it_to_cross_site_origins() {
+    let (addr, _) = server().await;
+    let (_, headers, _) = initialize(addr).await;
+    let session = session_id_of(&headers);
+    let header = ("Mcp-Session-Id", session.as_str());
+    post_mcp(
+        addr,
+        &[header],
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    let message = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"credential_status","arguments":{"request_id":"unknown"}}}"#;
+    let (_, _, body) = post_mcp(addr, &[header], message).await;
+    assert!(first_message(&body)["result"]["content"][0]["text"]
+        .as_str()
+        .is_some_and(|s| s.contains("not_found")));
+    let origin = String::from("https://other.invalid");
+    let (status, _, body) = post_mcp(addr, &[header, ("Origin", origin.as_str())], message).await;
+    assert!(status.starts_with("HTTP/1.1 4") || first_message(&body)["error"].is_object());
 }

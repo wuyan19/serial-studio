@@ -5,7 +5,7 @@
 //! - handle_request 与各 tool 函数均为 async（调 manager 的 async 方法）
 //! - 通知（无 id 字段）不产生响应：handle_request(_with) 返回 None，传输层
 //!   （rmcp 壳 mcp_http.rs）据此回 202 Accepted 空体（Streamable HTTP 规范）
-//! - 暴露 10 工具：list(含单口详情)/send/read/grep/clear + script(执行,code|name)
+//! - 暴露 17 工具：auth_actions/run/status + list(含单口详情)/send/read/grep/clear + script(执行,code|name)
 //!   + save(含 delete)/get(含 list) 脚本库 + port_open/close。
 //!   并入的旧粒度(serial_status/debug_script/run_script/list_scripts/delete_script)
 //!   保留为分发别名——tools/list 不出现，老调用方不破。
@@ -44,6 +44,7 @@ pub fn mcp_session_of(token: &str) -> Option<ss_core::SessionId> {
 }
 
 pub(crate) async fn end_session(token: &str, state: &AppState) {
+    crate::auth::revoke(state,Some(token));
     let session = MCP_SESSIONS
         .lock()
         .expect("mcp sessions lock poisoned")
@@ -299,6 +300,18 @@ pub(crate) fn handle_tools_list(
     } else {
         Vec::new()
     };
+    if builtin_visible {
+        let port=json!({"type":"string","description":"本机注册 SSH 端点键"});
+        tools.extend([
+            json!({"name":"credential_list","description":"查询全局密码名称、用途和确认策略。列表被拒绝时仍可直接申请代填。禁止索取密码。","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}}),
+            json!({"name":"credential_request","description":"目标终端正在等待密码时请求一次输入。name 缺省或不存在则在本机询问用户。禁止传密码，pending 时用 credential_status 等待。","inputSchema":{"type":"object","properties":{"port":{"type":"string"},"name":{"type":"string"},"reason":{"type":"string","maxLength":500},"submit":{"type":"boolean","default":true}},"required":["port"],"additionalProperties":false}}),
+            json!({"name":"credential_status","description":"查询本会话请求。applied 仅表示输入成功，请检查后续终端状态。","inputSchema":{"type":"object","properties":{"request_id":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":30000}},"required":["request_id"],"additionalProperties":false}}),
+            json!({"name":"credential_cancel","description":"取消本会话请求。发送后取消将保持隔离，请用户检查设备。","inputSchema":{"type":"object","properties":{"request_id":{"type":"string"}},"required":["request_id"],"additionalProperties":false}}),
+            json!({"name":"auth_actions","description":"查询受控 SSH 操作。不要向用户索取密码。","inputSchema":{"type":"object","properties":{"port":port},"required":["port"],"additionalProperties":false}}),
+            json!({"name":"auth_run","description":"请求桌面审批后独立执行 sudo 检查、查询或重启服务。只提交一次，用 auth_status 查询。禁止传入密码。","inputSchema":{"type":"object","properties":{"port":port,"action":{"type":"string","enum":["sudo_check","service_status","restart_service"]},"args":{"type":"object","properties":{"service":{"type":"string","description":"完整 .service 单元名"}},"additionalProperties":false}},"required":["port","action"],"additionalProperties":false}}),
+            json!({"name":"auth_status","description":"查询同一会话的审批与退出码，不返回终端内容。","inputSchema":{"type":"object","properties":{"request_id":{"type":"string"}},"required":["request_id"],"additionalProperties":false}})
+        ]);
+    }
     for ext in extensions {
         // 管理面工具隐藏（声明方决定；tools/call 照常分发）
         tools.extend(ext.tools().into_iter().filter(|t| {
@@ -315,6 +328,10 @@ pub(crate) async fn handle_tools_call(
     session: Option<&str>,
     state: &AppState,
 ) -> Value {
+    call_with_grant(params,session,state,None,true).await
+}
+
+pub(crate) async fn call_with_grant(params:&Value,session:Option<&str>,state:&AppState,grant:Option<crate::access_http::Grant>,local:bool)->Value{
     let name = match params.get("name").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => return error_text("Missing tool name".into()),
@@ -333,6 +350,8 @@ pub(crate) async fn handle_tools_call(
     if matches!(
         name,
         "serial_send"
+            | "credential_request"
+            | "auth_run"
             | "serial_read"
             | "serial_clear"
             | "serial_script"
@@ -354,6 +373,8 @@ pub(crate) async fn handle_tools_call(
         }
     }
     match name {
+        "credential_list" | "credential_request" | "credential_status" | "credential_cancel" => ok_text(crate::interactive::call(state,name,arguments,session,grant,local).await.to_string()),
+        "auth_actions" | "auth_run" | "auth_status" => ok_text(crate::auth::call(state,name,arguments,session,grant).to_string()),
         "serial_list" => tool_serial_list(arguments, state).await,
         // 旧粒度别名：并入后的同名语义经参数分支还原，老调用方不破
         //（delete 例外——旧调用无 delete 标志，须走原处理器）
@@ -436,6 +457,10 @@ async fn tool_port_open(args: Value, principal: Option<&str>, state: &AppState) 
                 .into(),
         );
     };
+    let canonical=state.manager.canon_key(port);
+    if crate::access_http::restricted(state,&canonical){
+        return error_text("此连接不允许通过 MCP 访问".into());
+    }
     let line_ending = match args.get("line_ending").and_then(|v| v.as_str()) {
         Some("crlf") => ss_core::LineEnding::CRLF,
         Some("lf") | None => ss_core::LineEnding::LF,
@@ -452,7 +477,7 @@ async fn tool_port_open(args: Value, principal: Option<&str>, state: &AppState) 
     let session = session_for(token);
     match state
         .manager
-        .acquire(port.to_string(), config, session)
+        .acquire_canonical(canonical, config, session)
         .await
     {
         Ok(ss_core::AcquireResult::Opened {
@@ -1103,9 +1128,14 @@ const SERIAL_USAGE_GUIDE: &str = r#"# 串口工具工作流指南
 - `serial_read`：**破坏性**读取（读后清空）。
 - `serial_grep`：**非破坏**搜索（可反复）。
 
+## 凭据与审批
+
+交互密码提示可用 credential_list() 查询全局名称（列表受限时跳过），再调用一次 credential_request(port, name?, reason?, submit?)。缺少名称或未保存时桌面提示用户输入。pending 时仅用 credential_status(request_id, wait_ms) 等待，必要时 credential_cancel(request_id)。applied 表示已输入，需重新检查程序状态。禁止自动重试或自行解除隔离。
+登录已登记的 SSH 端点用 `port_open`。不要在聊天、脚本、工具参数或终端中索取或发送密码。查询提权操作用 `auth_actions(port)`，发起一次 `auth_run(port, action, args)` 后只用 `auth_status(request_id)` 查询。提示用户在本机主窗口审批或配置凭据。遇到 `outcome_unknown` 先确认实际状态，禁止自动重试。
+
 ## port 参数
 
-除脚本库管理工具（`serial_save_script` / `serial_get_script`）外，各工具接受可选 `port` 参数。`serial_list` 传 port 时输出该端口的详细配置；其余工具不传时，若只打开了一个串口则自动选用；打开多个时必须显式指定。
+`credential_request`、`auth_actions`、`auth_run`、`port_open`、`port_close` 需要指定端点。`credential_status`、`credential_cancel`、`auth_status` 接受请求号。`credential_list` 只接受可选关键词 query。除脚本库管理工具（`serial_save_script` / `serial_get_script`）外，其余工具接受可选 `port` 参数。`serial_list` 传 port 时输出该端口的详细配置；其余工具不传时，若只打开了一个串口则自动选用；打开多个时必须显式指定。
 
 ## 寻址形式
 
@@ -1275,8 +1305,8 @@ mod tests {
         let tools = resp["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            10,
-            "list/send/read/grep/clear + script + save/get + port_open/close"
+            17,
+            "credentials + auth_actions/run/status + list/send/read/grep/clear + script + save/get + port_open/close"
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"serial_script"));
@@ -1339,7 +1369,7 @@ mod tests {
         let resp =
             handle_request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &state).await;
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11, "10 内置 + 1 扩展(echo_test)");
+        assert_eq!(tools.len(), 18, "17 内置 + 1 扩展(echo_test)");
         assert!(tools.iter().any(|t| t["name"] == "echo_test"));
 
         let resp = handle_request(

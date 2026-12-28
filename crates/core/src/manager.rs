@@ -556,6 +556,48 @@ impl SerialManager {
         }
     }
 
+    /// Reserve this physical instance. A reopened port always has a new command queue.
+    pub async fn isolate(&self, port: &str) -> Option<crate::isolation::Terminal> {
+        self.isolate_for(port, None).await
+    }
+
+    pub async fn held_instance(&self, port: &str, holder: SessionId) -> Option<u64> {
+        let ports = self.ports.lock().await;
+        let h = ports.get(port)?;
+        (h.holders.contains(&holder) && !h.disconnected).then_some(h.instance)
+    }
+
+    pub async fn isolate_for(
+        &self,
+        port: &str,
+        expected: Option<(SessionId, u64)>,
+    ) -> Option<crate::isolation::Terminal> {
+        let (queue, ending) = {
+            let ports = self.ports.lock().await;
+            let h = ports.get(port)?;
+            if expected.is_some_and(|(holder, instance)| {
+                !h.holders.contains(&holder) || h.instance != instance
+            }) {
+                return None;
+            }
+            (
+                h.physical.as_ref()?.command_tx.clone(),
+                h.config.line_ending,
+            )
+        };
+        let (tx, rx) = oneshot::channel();
+        queue.try_send(PortCommand::Reserve(tx)).ok()?;
+        let lease = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .ok()?
+            .ok()?;
+        Some(crate::isolation::Terminal {
+            queue,
+            lease,
+            ending,
+        })
+    }
+
     /// 写入数据。
     pub async fn write(&self, port: String, data: Bytes) -> Result<usize, SerialError> {
         self.write_canonical(self.canon_key(&port), data).await

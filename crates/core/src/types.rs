@@ -224,6 +224,9 @@ pub struct RemoteDevice {
     pub secure_port: Option<u16>,
     #[serde(default, rename = "verifyHttp", skip_serializing_if = "is_false")]
     pub verify_http: bool,
+    /// WSS with server authentication only. Never pair or expose private ports.
+    #[serde(default, rename="tlsOnly",skip_serializing_if="is_false")]
+    pub tls_only: bool,
     /// 可选昵称；空则 UI 回退 host:port。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
@@ -231,7 +234,7 @@ pub struct RemoteDevice {
 
 impl RemoteDevice {
     pub fn requires_verification(&self) -> bool {
-        self.secure_port.is_some() || self.verify_http
+        (self.secure_port.is_some() && !self.tls_only) || self.verify_http
     }
 }
 

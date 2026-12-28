@@ -6,7 +6,12 @@ const CATS = buildSettingsCategories(true, true); // 服务器模式（条目最
 
 describe("buildSettingsCategories", () => {
   it("本机设置分类齐全且 id 唯一", () => {
-    expect(CATS.map((c) => c.id)).toEqual(["connection", "remote-access", "appearance", "shortcuts", "about"]);
+    expect(CATS.map((c) => c.id)).toEqual(["connection", "remote-access", "credentials", "appearance", "shortcuts", "about"]);
+  });
+  it("密码管理仅在本机桌面端显示，并可搜索", () => {
+    expect(filterSettings("代填", CATS).map(c => c.id)).toEqual(["credentials"]);
+    expect(buildSettingsCategories(false, true).some(c => c.id === "credentials")).toBe(false);
+    expect(buildSettingsCategories(false, false).some(c => c.id === "credentials")).toBe(false);
   });
   it("服务器模式连接分类是监听条目，客户端模式是主机/端口", () => {
     const serverIds = CATS.find((c) => c.id === "connection")!.items.map((i) => i.id);

@@ -23,6 +23,8 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 /// 发给端口任务的命令。
 pub enum PortCommand {
+    Reserve(oneshot::Sender<crate::isolation::Lease>),
+    Secret(crate::isolation::Lease, zeroize::Zeroizing<String>),
     Write(Bytes, oneshot::Sender<Result<usize, SerialError>>),
     Close(oneshot::Sender<()>),
 }
@@ -82,6 +84,7 @@ pub async fn run(
     tracing::info!("端口任务启动: {}", port_name);
 
     // 读/写分离：try_clone 复制一份给 write，两个独立 Mutex 不互斥。
+    let supported = port.supports_sensitive();
     let write_port_raw = port.try_clone();
     let read_port = Arc::new(std::sync::Mutex::new(port));
     let write_port = match write_port_raw {
@@ -103,6 +106,8 @@ pub async fn run(
     // 直接 push + publish（都是同步调用，blocking 线程可直接做）。
     // quit 由调用方(manager)创建并持有于 PhysicalLayer——teardown 的 abort 路径
     // 也要能置位(running 内部创建的话 abort 后无人能触达)。
+    let gate = crate::isolation::Gate::new(supported);
+    let reader = gate.clone();
     let quit_read = Arc::clone(&quit);
     let port_for_read = Arc::clone(&read_port);
     let event_bus_read = Arc::clone(&event_bus);
@@ -138,7 +143,7 @@ pub async fn run(
                         Err(e) => {
                             event_bus_read.publish(SerialEvent::Error {
                                 port: name_for_read.clone(),
-                                message: format!("读取错误: {}", e),
+                                message: if reader.sensitive() { "端口读取失败".into() } else {format!("读取错误: {}", e)},
                             });
                             // 设备断开:通知 manager drainer(标 disconnected + 发 PortDisconnected)。
                             // spawn_blocking 内不能 .await,用 try_send 同步发;通道满(极端)丢则 warn 留痕
@@ -159,7 +164,10 @@ pub async fn run(
                     }
                 };
                 if n > 0 {
-                    let data = buf[..n].to_vec();
+                    let data = reader.receive(&buf[..n]);
+                    buf[..n].fill(0);
+                    if data.is_empty() && n < buf.len() { break; }
+                    if data.is_empty() { continue; }
                     rx_buffer_read.push(&data);
                     event_bus_read.publish(SerialEvent::DataReceived {
                         port: name_for_read.clone(),
@@ -181,7 +189,32 @@ pub async fn run(
     loop {
         tokio::select! {
             cmd = command_rx.recv() => match cmd {
+                Some(PortCommand::Reserve(reply)) => {
+                    if let Some(mut lease) = gate.reserve() {
+                        let port=write_port.clone();
+                        if let Ok(Ok(guard))=tokio::task::spawn_blocking(move||port.lock().unwrap().reserve_sensitive()).await{
+                            lease.2=guard;
+                            let _ = reply.send(lease);
+                        }
+                    }
+                }
+                Some(PortCommand::Secret(lease, data)) => {
+                    if !gate.owns(&lease) { continue; }
+                    let port = write_port.clone();
+                    let stop = quit.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut writer = port.lock().unwrap();
+                        if !stop.load(Ordering::Acquire) && lease.begin() {
+                            let ok = writer.write_sensitive(data.as_bytes()).is_ok();
+                            lease.written(ok);
+                        }
+                    }).await.ok();
+                }
                 Some(PortCommand::Write(data, response_tx)) => {
+                    if gate.busy() {
+                        let _ = response_tx.send(Err(SerialError::WriteFailed("认证隔离中".into())));
+                        continue;
+                    }
                     if response_tx.is_closed() {
                         continue;
                     }

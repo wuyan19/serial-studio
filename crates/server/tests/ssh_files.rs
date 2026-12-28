@@ -56,6 +56,7 @@ use ss_server::ssh::files::{execute, release_owner, FileOperation, FileResult};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         state.devices.update_registry(&[ss_core::RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: "hub".into(),
             host: "127.0.0.1".into(),
@@ -207,6 +208,7 @@ use ss_server::ssh::files::{execute, release_owner, FileOperation, FileResult};
         drop(listener);
         state.devices.update_registry(&[ss_core::RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: "hub".into(),
             host: "127.0.0.1".into(),

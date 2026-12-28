@@ -22,6 +22,8 @@ pub mod config;
 pub mod macros_store;
 /// MCP JSON-RPC 层。pub 供二次宿主（topo-hub）的扩展工具做集成测试——
 /// 经 handle_request 走完整调度链（内置 + 扩展），绕过 axum 更轻。
+pub mod auth;
+pub mod interactive;
 pub mod mcp;
 /// /mcp 的 rmcp 传输壳（Streamable HTTP）：rmcp 类型 ↔ mcp.rs JSON 面的边界转换。
 pub mod mcp_http;

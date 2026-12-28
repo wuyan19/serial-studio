@@ -96,6 +96,7 @@ mod tests {
     fn dev(id: &str, nick: Option<&str>) -> RemoteDevice {
         RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: id.into(),
             host: "127.0.0.1".into(),

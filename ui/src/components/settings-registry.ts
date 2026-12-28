@@ -6,7 +6,7 @@ import type { ActionId } from "../types";
 import { ACTION_LABELS } from "../shortcuts";
 import { isTauri } from "../lib";
 
-export type SettingsCategoryId = "appearance" | "connection" | "remote-access" | "shortcuts" | "about";
+export type SettingsCategoryId = "appearance" | "connection" | "remote-access" | "credentials" | "shortcuts" | "about";
 
 export interface SettingItemDef {
   id: string;
@@ -99,6 +99,13 @@ export function buildSettingsCategories(showServer: boolean, desktop = isTauri()
       items: [
         { id: "srv.access", label: "远程访问验证", keywords: ["二次认证", "验证码", "刷新时间", "安全", "保护范围", "TLS", "HTTPS", "撤销授权"], control: "srv-access" },
       ],
+    }] : []),
+    ...(showServer && desktop ? [{
+      id: "credentials" as const,
+      label: "密码管理",
+      description: "所有终端共用这些密码。可为每个密码单独设置 Agent 使用前是否需要确认。",
+      keywords: ["凭据", "password", "credential", "代填", "免确认", "Agent"],
+      items: [{ id: "credentials.list", label: "密码管理", control: "credentials" }],
     }] : []),
     {
       id: "appearance",

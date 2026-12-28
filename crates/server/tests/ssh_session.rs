@@ -522,10 +522,10 @@ async fn ws_ssh_save_list_next_roundtrip() {
     let (url, _ssh) = boot_ws().await;
     let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
 
-    // save:全量写两台(密钥+密码,camelCase 线格式) → 应回 ssh_hosts
+    // save:全量写两台(密钥+Agent,camelCase 线格式) → 应回 ssh_hosts
     let save = r#"{"action":"ssh_save","hosts":[
         {"id":"h1","host":"192.0.2.10","port":22,"username":"root","auth":{"type":"key","keyPath":"~/.ssh/id_ed25519"},"endpoints":[{"name":"shell","type":"shell"}]},
-        {"id":"h2","host":"192.0.2.11","port":2222,"username":"pi","nickname":"车间网关","auth":{"type":"password","password":"pw"},"endpoints":[{"name":"shell","type":"shell","alias":"控制台"}]}]}"#;
+        {"id":"h2","host":"192.0.2.11","port":2222,"username":"pi","nickname":"车间网关","auth":{"type":"agent"},"endpoints":[{"name":"shell","type":"shell","alias":"控制台"}]}]}"#;
     ws.send(Message::Text(save.into())).await.unwrap();
     let echo = tokio::time::timeout(Duration::from_secs(3), async {
         loop {

@@ -345,6 +345,7 @@ mod tests {
         let devices = Arc::new(DeviceClientManager::empty(meta_tx.clone(), "inst-self"));
         devices.update_registry(&[ss_core::RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: "uuid-b".into(),
             host: "127.0.0.1".into(),
@@ -447,6 +448,7 @@ mod tests {
         let devices = Arc::new(DeviceClientManager::empty(meta_tx.clone(), "inst-self"));
         devices.update_registry(&[ss_core::RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: "uuid-b".into(),
             host: "127.0.0.1".into(),
@@ -481,6 +483,7 @@ mod tests {
         let devices = Arc::new(DeviceClientManager::empty(meta_tx.clone(), "inst-self"));
         devices.update_registry(&[ss_core::RemoteDevice {
             secure_port: None,
+            tls_only: false,
             verify_http: false,
             id: "uuid-b".into(),
             host: "127.0.0.1".into(),

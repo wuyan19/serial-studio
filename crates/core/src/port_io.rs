@@ -15,6 +15,18 @@ use std::io;
 
 /// 端口 IO:全双工字节通道。
 pub trait PortIo: io::Read + io::Write + Send {
+    /// Transports opt in explicitly. Relays must use a dedicated protected channel.
+    fn supports_sensitive(&self) -> bool {
+        false
+    }
+    /// A relay reserves the same physical instance downstream before approval.
+    /// Dropping the guard cancels an unused reservation.
+    fn reserve_sensitive(&mut self) -> io::Result<Option<Box<dyn Send + Sync>>> {
+        Ok(None)
+    }
+    fn write_sensitive(&mut self, _data: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// 克隆一个共享同一底层流的句柄。
     fn try_clone(&self) -> io::Result<Box<dyn PortIo>>;
 }
@@ -47,6 +59,12 @@ impl io::Write for SerialPortIo {
 }
 
 impl PortIo for SerialPortIo {
+    fn supports_sensitive(&self) -> bool {
+        true
+    }
+    fn write_sensitive(&mut self, data: &[u8]) -> io::Result<()> {
+        io::Write::write_all(self, data)
+    }
     fn try_clone(&self) -> io::Result<Box<dyn PortIo>> {
         self.0
             .try_clone()

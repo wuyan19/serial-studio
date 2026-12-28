@@ -71,10 +71,11 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// 失败原因,调用方不等满超时),随后任务退出。
 pub(crate) async fn run_session(
     record: SshHostRecord,
+    pin: Option<String>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SshCommand>,
     dead: Arc<AtomicBool>,
 ) {
-    let handle = match connect_and_auth(&record).await {
+    let handle = match connect_pinned(&record, pin).await {
         Ok(h) => h,
         Err(e) => {
             dead.store(true, Ordering::Release);
@@ -103,6 +104,7 @@ pub(crate) async fn run_session(
 // `classified` 带回 connect_and_auth(russh 的 UnknownKey 错误本身不带指纹)。
 
 pub(crate) struct HostKeyChecker {
+    pin: Option<String>,
     host: String,
     port: u16,
     /// 拒绝原因分类槽(首连/变更时由 check_server_key 写入)。
@@ -152,6 +154,10 @@ fn client_config(record: &SshHostRecord) -> Arc<client::Config> {
 /// 信任并记录服务器指纹(确认弹窗的"信任并连接"):无锁定直连一次,记录即断。
 /// 只做 KEX 阶段的 host key 交换,不认证、不开通道。返回指纹供回显。
 pub fn trust_host_key(record: SshHostRecord) -> Result<String, String> {
+    trust_verified(record,None)
+}
+
+pub fn trust_verified(record:SshHostRecord,expected:Option<&str>)->Result<String,String>{
     let seen = Arc::new(std::sync::Mutex::new(None));
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|_| "无 tokio 运行时(内部错误)".to_string())?;
@@ -169,6 +175,9 @@ pub fn trust_host_key(record: SshHostRecord) -> Result<String, String> {
         let Some((fp, _kt)) = seen.lock().unwrap().clone() else {
             return Err("未完成密钥交换(未取得指纹)".to_string());
         };
+        if expected.is_some_and(|expected| expected!=fp) {
+            return Err("主机指纹与确认时不一致，拒绝保存".into());
+        }
         store::remember_fingerprint(&record.host, record.port, &fp)
             .map_err(|e| format!("写入 known_hosts 失败: {e}"))?;
         tracing::info!(
@@ -200,7 +209,7 @@ impl client::Handler for HostKeyChecker {
         let fp = fingerprint_of(key);
         let kt = key_type_of(key);
         match store::known_fingerprint(&self.host, self.port) {
-            Some(known) if known == fp => Ok(true),
+            Some(known) if known == fp && self.pin.as_ref().is_none_or(|pin| pin == &fp) => Ok(true),
             None => {
                 tracing::info!(
                     "SSH 首连 {}:{} 指纹未登记({kt} {fp}),拒绝待确认",
@@ -247,6 +256,17 @@ impl client::Handler for TrustAndRecordChecker {
     }
 }
 
+/// Key exchange only. Never authenticate or persist a fingerprint.
+pub async fn probe_key(record: &SshHostRecord) -> Result<String,String> {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let checker = TrustAndRecordChecker { seen: seen.clone() };
+    let handle = tokio::time::timeout(CONNECT_TIMEOUT, connect_ssh(record, checker))
+        .await.map_err(|_| "指纹探测超时")?.map_err(|_| "SSH 密钥交换失败")?;
+    let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "").await;
+    let fp = seen.lock().unwrap().take().ok_or("未取得指纹")?;
+    Ok(fp.0)
+}
+
 #[tokio::test]
 #[ignore = "requires SS_TEST_LOCAL_HOST and SSH on port 22"]
 async fn measure_local_ssh() {
@@ -278,9 +298,18 @@ async fn measure_local_ssh() {
 pub(crate) async fn connect_and_auth(
     record: &SshHostRecord,
 ) -> Result<Handle<HostKeyChecker>, SshOpenError> {
+    let pin = match &record.auth {
+        SshAuthRecord::Credential {fingerprint,..} => Some(fingerprint.clone()),
+        _ => None,
+    };
+    connect_pinned(record,pin).await
+}
+
+pub(crate) async fn connect_pinned(record:&SshHostRecord,pin:Option<String>) -> Result<Handle<HostKeyChecker>,SshOpenError>{
     let classified = Arc::new(std::sync::Mutex::new(None));
     let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let checker = HostKeyChecker {
+            pin,
             host: record.host.clone(),
             port: record.port,
             classified: Arc::clone(&classified),
@@ -305,7 +334,7 @@ pub(crate) async fn connect_and_auth(
                     record.host, record.port
                 ))
             })?;
-        if !authenticate(&mut handle, &record.username, &record.auth).await? {
+        if !authenticate(&mut handle, record).await? {
             return Err(SshOpenError::AuthFailed {
                 method: auth_label(&record.auth).to_string(),
             });
@@ -335,7 +364,7 @@ pub fn auth_label(auth: &SshAuthRecord) -> &'static str {
     match auth {
         SshAuthRecord::Key { .. } => "密钥",
         SshAuthRecord::Agent => "Agent",
-        SshAuthRecord::Password { .. } => "密码",
+        SshAuthRecord::Password { .. } | SshAuthRecord::Credential {..} => "密码",
     }
 }
 
@@ -354,15 +383,26 @@ fn expand_tilde(p: &str) -> String {
 
 async fn authenticate(
     handle: &mut Handle<HostKeyChecker>,
-    user: &str,
-    auth: &SshAuthRecord,
+    record: &SshHostRecord,
 ) -> Result<bool, SshOpenError> {
-    match auth {
+    let user=record.username.as_str();
+    match &record.auth {
+        SshAuthRecord::Credential { credential_id, fingerprint } => {
+            if uuid::Uuid::parse_str(credential_id).is_err() || super::vault::fingerprint(record).as_ref()!=Ok(fingerprint) {
+                return Err(SshOpenError::into_freeform("凭据绑定不匹配".into()))
+            }
+            let secret=super::vault::read(record,fingerprint,credential_id)
+                .map_err(SshOpenError::into_freeform)?;
+            let result=handle.authenticate_password(user,secret.as_str()).await
+                .map_err(|_|SshOpenError::into_freeform("SSH 认证失败".into()))?;
+            Ok(result.success())
+        }
         SshAuthRecord::Password { password } => {
+            if password.is_empty(){return Err(SshOpenError::into_freeform("旧密码未迁移，请在本机核验指纹并重新录入".into()))}
             let r = handle
                 .authenticate_password(user, password.clone())
                 .await
-                .map_err(|e| SshOpenError::into_freeform(e.to_string()))?;
+                .map_err(|_| SshOpenError::into_freeform("SSH 认证失败".into()))?;
             Ok(r.success())
         }
         SshAuthRecord::Key { key_path } => {

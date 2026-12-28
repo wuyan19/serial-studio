@@ -10,6 +10,7 @@
 //!
 //! core 不依赖 axum/clap/tauri，保持可测试性。
 
+pub mod isolation;
 pub mod error;
 pub mod event_bus;
 pub mod macros;

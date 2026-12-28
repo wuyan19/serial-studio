@@ -102,7 +102,7 @@ it("shows an SSH timeout on its own tab, retries in place, and releases a dismis
   expect(socket.sent.filter((msg) => msg.action === "close")).toEqual([{ action: "close", port: ssh.name }]);
 });
 
-it("duplicates an SSH device as a new entry while leaving its saved password out of the form", async () => {
+it("never copies or transmits an SSH password when duplicating via WS", async () => {
   const original: SshHost = {
     id: ssh.device!.id,
     host: "192.0.2.20",
@@ -137,7 +137,7 @@ it("duplicates an SSH device as a new entry while leaving its saved password out
   expect([host.selectionStart, host.selectionEnd]).toEqual([0, original.host.length]);
   expect(nickname.value).toBe("Lab 副本");
   expect(password.value).toBe("");
-  expect(password.placeholder).toBe("留空沿用原设备密码");
+  expect(password.disabled).toBe(true);
   expect(save.disabled).toBe(true);
   const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
   await act(async () => {
@@ -146,15 +146,8 @@ it("duplicates an SSH device as a new entry while leaving its saved password out
     setValue.call(nickname, "Lab 2");
     nickname.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  expect(save.disabled).toBe(false);
-  await act(async () => save.click());
-  const saves = socket.sent.filter((message) => message.action === "ssh_save");
-  expect(saves).toHaveLength(1);
-  const [retained, copy] = saves[0].hosts!;
-  expect(retained).toEqual(original);
-  expect(copy.id).not.toBe(original.id);
-  expect(copy.id).not.toBe("");
-  expect(copy).toEqual({ ...original, id: copy.id, host: "192.0.2.21", nickname: "Lab 2" });
+  expect(save.disabled).toBe(true);
+  expect(socket.sent.some((message) => message.action === "ssh_save")).toBe(false);
 });
 
 it("refocuses and selects the existing search query on every search shortcut", async () => {

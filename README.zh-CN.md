@@ -44,7 +44,7 @@ SSH 登录远端 Linux、或把开发板经远程设备协议级联进来，后�
   - **本地** 桌面应用（IPC 直连，绕过网络）。
   - **Web** —— 浏览器开 `http://host:port/`，界面内嵌在二进制里。
   - **远程** —— 从桌面应用开一个远程窗口连到另一台机器的 Serial Studio。
-- **MCP** —— 把端口暴露给 LLM：12 个工具覆盖读写、搜索、状态与脚本，可用端口名
+- **MCP** —— 把端口暴露给 LLM：工具覆盖读写、搜索、状态与脚本，可用端口名
   **或别名** 寻址，远程设备端口同样直达。
 - **Telnet** —— 兼容老式终端客户端。
 
@@ -142,12 +142,10 @@ systemd 可使用 `ExecStart=/opt/serial-studio/serial-studio.AppImage --no-gui 
 
 ## 🤖 MCP
 
-`POST /mcp`,JSON-RPC 协议。共 12 个工具:6 个基础(`serial_list`、`serial_send`、
-`serial_read`、`serial_status`、`serial_grep`、`serial_clear`),2 个脚本执行
-(`serial_debug_script` 临时执行 JS 代码、`serial_run_script` 按名执行已保存脚本
-——均受 `enable_scripting` 开关控制),4 个脚本库管理(`serial_save_script`、
-`serial_get_script`、`serial_list_scripts`、`serial_delete_script`——纯数据管理,
-不受开关限制)。`port` 参数可用真实端口名 **或别名**。
+`POST /mcp` 使用 JSON-RPC。通过 `tools/list` 查看端口开关、读写、搜索、脚本和凭据代用工具。端口可以使用名称或别名。
+
+Windows 桌面端在 SSH 设备编辑页管理登录密码和 sudo 密码。Agent 使用 `port_open` 登录已登记的端点，通过 `auth_actions`、`auth_run`、`auth_status` 请求审批和查询提权结果。请勿在聊天、脚本或工具参数中传入密码。「设置」→「密码管理」支持全局密码及每条密码独立确认。本机串口、WSS 远程公开串口和 SSH 共用 `credential_list`、`credential_request`、`credential_status`、`credential_cancel`。未验证 MCP 客户端默认不可查看列表且每次使用都要确认。可分别开启列表查询及直接使用免确认密码。未保存的密码可在桌面临时输入或保存。仅向可信程序和节点代填。详见[凭据代用说明](docs/agent-credentials.md)。
+
 两个 prompt：`serial_usage_guide`（工具面工作流）与 `serial_script_guide`（脚本 API 与约束）。
 
 ### 从 Claude Code 接入

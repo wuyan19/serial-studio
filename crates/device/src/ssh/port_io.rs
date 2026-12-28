@@ -170,6 +170,8 @@ impl io::Write for SshPortIo {
 }
 
 impl PortIo for SshPortIo {
+    fn supports_sensitive(&self)->bool { true }
+    fn write_sensitive(&mut self,data:&[u8])->io::Result<()> { io::Write::write_all(self,data) }
     fn try_clone(&self) -> io::Result<Box<dyn PortIo>> {
         Ok(Box::new(SshPortIo {
             shared: Arc::clone(&self.shared),

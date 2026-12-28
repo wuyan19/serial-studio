@@ -5,6 +5,8 @@ import type { Macro, PortInfo, RemoteDevice, Script, ScriptParam, SerialConfig, 
 import { BAUD_RATES, copyText, displayPortName, isTauri, prefillRunValues } from "../lib";
 import { IconAlert, IconCode, IconCopy, IconExport, IconGlobe, IconPlug, IconSsh } from "../icons";
 import { ConfigRow, overlayClose, useDialogA11y, useDialogKeys, useEscClose } from "./primitives";
+import { SudoCredential } from "./credentials";
+import { getMode } from "../lib";
 import { marked } from "marked";
 import { DEFAULT_ACCESS_PORT, HTTP_ACCESS_WARNING, validAccessPort, type DesktopAccessMode } from "../access";
 
@@ -405,8 +407,8 @@ export function ScriptSkillDialog({
 }
 
 export function RemoteDialog({ input, onChange, onConfirm, onCancel, existing, allowSecure = false }: {
-  input: { host: string; port: number; nickname: string; securePort?: number; verifyHttp?: boolean };
-  onChange: (v: { host: string; port: number; nickname: string; securePort?: number; verifyHttp?: boolean }) => void;
+  input: { host: string; port: number; nickname: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean };
+  onChange: (v: { host: string; port: number; nickname: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean }) => void;
   onConfirm: () => void;
   onCancel: () => void;
   /** 已存在设备地址列表（"host:port"），用于重复拦截 */
@@ -414,7 +416,7 @@ export function RemoteDialog({ input, onChange, onConfirm, onCancel, existing, a
   allowSecure?: boolean;
 }) {
   const host = input.host.trim();
-  const mode: DesktopAccessMode = input.securePort !== undefined ? "https" : input.verifyHttp ? "http" : "legacy";
+  const mode: DesktopAccessMode = input.tlsOnly ? "wss" : input.securePort !== undefined ? "https" : input.verifyHttp ? "http" : "legacy";
   const dup = host !== "" && existing.includes(`${host}:${input.port}`);
   const invalid = host === "" || dup || !validAccessPort(input.port) || (input.securePort !== undefined && !validAccessPort(input.securePort));
   // Enter 是 window 级监听,不看按钮 disabled——主操作必须自带校验,否则键盘路径绕过拦截
@@ -438,9 +440,10 @@ export function RemoteDialog({ input, onChange, onConfirm, onCancel, existing, a
           <ConfigRow label="访问验证">
             <select className="field-select" aria-label="访问验证" value={mode} onChange={(e) => {
               const value = e.target.value;
-              onChange({ ...input, securePort: value === "https" ? DEFAULT_ACCESS_PORT : undefined, verifyHttp: value === "http" || undefined });
+              onChange({ ...input, tlsOnly: value === "wss" || undefined, securePort: value === "https" || value === "wss" ? DEFAULT_ACCESS_PORT : undefined, verifyHttp: value === "http" || undefined });
             }}>
               <option value="legacy">不验证（旧版兼容）</option>
+              <option value="wss">WSS 加密（公开端口，支持 Agent 代填）</option>
               <option value="https">HTTPS 验证（推荐）</option>
               <option value="http">HTTP 验证</option>
             </select>
@@ -844,11 +847,11 @@ function SshHostForm({
   );
   const [password, setPassword] = useState("");
   const [allowLegacyMac, setAllowLegacyMac] = useState(initial?.allowLegacyMac ?? false);
-  const savedPassword = initial?.auth.type === "password" ? initial.auth.password : "";
-  const savedPasswordHint = duplicate ? "留空沿用原设备密码" : "已保存，留空不变";
+  const savedPassword = isEdit && initial.auth.type === "password" && host.trim() === initial.host && port === initial.port && username.trim() === initial.username;
+  const savedPasswordHint = "留空保留原绑定";
   const others = isEdit ? existing.filter((h) => h.id !== initial.id) : existing;
   const dup = host.trim() !== "" && others.some((h) => h.host === host.trim() && h.port === port && h.username === username.trim());
-  const missingPassword = authType === "password" && password === "" && savedPassword === "";
+  const missingPassword = authType === "password" && (getMode() !== "local" || (password === "" && !savedPassword));
   const invalid =
     host.trim() === "" ||
     username.trim() === "" ||
@@ -862,7 +865,7 @@ function SshHostForm({
         ? { type: "key", keyPath: keyPath.trim() }
         : authType === "agent"
           ? { type: "agent" }
-          : { type: "password", password: password !== "" ? password : savedPassword };
+          : { type: "password", password };
     onSave({
       id: isEdit ? initial.id : "",
       host: host.trim(),
@@ -973,14 +976,17 @@ function SshHostForm({
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                disabled={getMode() !== "local"}
                 placeholder={savedPassword ? savedPasswordHint : "输入密码"}
                 className="field"
                 autoComplete="new-password"
               />
             </ConfigRow>
-            <p className="dialog__hint">密码以明文保存，请确保存储位置受控。</p>
+            <p className="dialog__hint">仅本机 Windows 凭据库。保存前需核验主机指纹。已授权访问此端点的客户端可共享登录会话。</p>
           </>
         )}
+        {isEdit && getMode() === "local" && host.trim() === initial.host && port === initial.port && username.trim() === initial.username &&
+          <SudoCredential key={initial.id} hostId={initial.id} />}
         <label className="dlg-settings__check">
           <input type="checkbox" checked={allowLegacyMac} onChange={(event) => setAllowLegacyMac(event.target.checked)} />
           允许旧版 MAC（hmac-sha1）
@@ -1020,7 +1026,7 @@ export function SshAuthDialog({
   onEdit: () => void;
   onCancel: () => void;
 }) {
-  const isPassword = host.auth.type === "password";
+  const isPassword = host.auth.type === "password" && getMode() === "local";
   const [password, setPassword] = useState("");
   const [updateSaved, setUpdateSaved] = useState(true);
   const canRetry = isPassword && password !== "";
@@ -1061,7 +1067,7 @@ export function SshAuthDialog({
             <p className="dialog__hint">
               {host.auth.type === "key"
                 ? `密钥认证被服务器拒绝(${(host.auth as { keyPath: string }).keyPath})。`
-                : "SSH Agent 中没有该服务器接受的密钥。"}
+                : host.auth.type === "password" ? "请在本机主窗口更新登录密码。" : "SSH Agent 中没有该服务器接受的密钥。"}
               可改用密码认证,或更新密钥后重试。
             </p>
             <div className="btn-row">

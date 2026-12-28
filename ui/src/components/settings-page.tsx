@@ -18,15 +18,16 @@ import {
 } from "../updater";
 import { overlayClose, useDialogA11y } from "./primitives";
 import { AccessSettings } from "./access-settings";
-import { IconCheck, IconClose, IconCopy, IconGear, IconInfo, IconKeyboard, IconLock, IconServer, IconShirt, IconWinMax, IconWinRestore } from "../icons";
+import { IconCheck, IconClose, IconCopy, IconGear, IconInfo, IconKeyboard, IconKey, IconLock, IconServer, IconShirt, IconWinMax, IconWinRestore } from "../icons";
 import {
   buildSettingsCategories, filterSettings,
   type FilteredCategory, type SettingItemDef, type SettingsCategoryId,
 } from "./settings-registry";
 
+import { InteractiveCredentials } from "./credentials";
 import "./settings-page.css";
 
-const CATEGORY_ICONS = { connection: <IconServer />, "remote-access": <IconLock />, appearance: <IconShirt />, shortcuts: <IconKeyboard />, about: <IconInfo /> };
+const CATEGORY_ICONS = { connection: <IconServer />, "remote-access": <IconLock />, credentials: <IconKey />, appearance: <IconShirt />, shortcuts: <IconKeyboard />, about: <IconInfo /> };
 
 export function SettingsPage({
   initialCategory,
@@ -54,6 +55,7 @@ export function SettingsPage({
   showServer: boolean;
   onClose: () => void;
 }) {
+  const credentialBack = useRef<(() => boolean) | null>(null);
   const [active, setActive] = useState<SettingsCategoryId>(initialCategory);
   const [query, setQuery] = useState("");
   /** 最大化 ⇄ 紧凑：紧凑=居中卡片 880×680（默认打开），最大化=94vw×90vh。 */
@@ -185,6 +187,7 @@ export function SettingsPage({
         if (downloading) return; // 更新流程中不关页（进度指示消失会误暗示已取消）
         e.preventDefault();
         e.stopImmediatePropagation();
+        if (credentialBack.current?.()) return;
         // VS Code 语义：先清搜索词，再关页
         if (query) setQuery("");
         else onClose();
@@ -247,7 +250,7 @@ export function SettingsPage({
                 className="dlg-settings__toc-item"
                 aria-current={!queryActive && c.id === active ? "page" : undefined}
                 data-active={!queryActive && c.id === active ? "true" : undefined}
-                onClick={() => { setQuery(""); setActive(c.id); }}
+                onClick={() => { setRecording(null); setQuery(""); setActive(c.id); }}
               >
                 {CATEGORY_ICONS[c.id]}<span className="dlg-settings__toc-label" title={c.label}>{c.label}</span>
                 {queryActive && <span className="dlg-settings__toc-count">{hitCount(c)}</span>}
@@ -275,6 +278,7 @@ export function SettingsPage({
                 {c.items
                   .filter((it) => it.control !== "about-block" && !it.control.startsWith("shortcut-"))
                   .map((item) => (
+                    item.control === "credentials" ? <InteractiveCredentials key={item.id} backRef={credentialBack} /> :
                     item.control === "srv-access" ? <AccessSettings key={item.id} /> : <SettingRow key={item.id} item={item}>
                       {renderControl(item)}
                     </SettingRow>

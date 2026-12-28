@@ -111,6 +111,8 @@ impl RemoteSharedIo {
 /// 远端端口的 PortIo 句柄。write 经命令通道发往设备连接(单通道保序),
 /// 回执由 DeviceClient 的 reader 收到 Ok/Error 后路由回来。
 pub(crate) struct RemotePortIo {
+    ticket:Option<uuid::Uuid>,
+    instance:Option<u64>,
     shared: Arc<RemoteSharedIo>,
     /// 设备命令通道(与 open 同一通道——写与开关天然保序,close 不走旁路)。
     cmd_tx: tokio::sync::mpsc::UnboundedSender<DeviceCommand>,
@@ -125,8 +127,11 @@ impl RemotePortIo {
         cmd_tx: tokio::sync::mpsc::UnboundedSender<DeviceCommand>,
         inner: std::sync::Arc<super::client::DeviceInner>,
         port: String,
+        instance:Option<u64>,
     ) -> Self {
         Self {
+            instance,
+            ticket:None,
             shared,
             cmd_tx,
             inner,
@@ -204,10 +209,79 @@ impl io::Write for RemotePortIo {
     }
 }
 
+struct RemoteReservation {
+    ticket: uuid::Uuid,
+    port: String,
+    instance: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<DeviceCommand>,
+}
+impl Drop for RemoteReservation {
+    fn drop(&mut self) {
+        let (reply, _) = std::sync::mpsc::channel();
+        let _ = self.tx.send(DeviceCommand::Sensitive {
+            kind: *b"SSX1",
+            ticket: self.ticket,
+            port: self.port.clone(),
+            instance: self.instance,
+            data: Default::default(),
+            reply,
+        });
+    }
+}
 impl PortIo for RemotePortIo {
+    fn reserve_sensitive(&mut self) -> io::Result<Option<Box<dyn Send + Sync>>> {
+        if !self.supports_sensitive() {
+            return Ok(None);
+        }
+        let ticket = uuid::Uuid::new_v4();
+        let guard = RemoteReservation {
+            ticket,
+            port: self.port.clone(),
+            instance: self.instance.unwrap(),
+            tx: self.cmd_tx.clone(),
+        };
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.cmd_tx
+            .send(DeviceCommand::Sensitive {
+                kind: *b"SSB1",
+                ticket,
+                port: self.port.clone(),
+                instance: guard.instance,
+                data: Default::default(),
+                reply,
+            })
+            .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+        rx.recv_timeout(Duration::from_millis(1800))
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        self.ticket = Some(ticket);
+        Ok(Some(Box::new(guard)))
+    }
+    fn supports_sensitive(&self) -> bool {
+        self.inner.dev.secure_port.is_some() && self.instance.is_some()
+    }
+    fn write_sensitive(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if !self.supports_sensitive() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.cmd_tx
+            .send(DeviceCommand::Sensitive {
+                kind: *b"SSI1",
+                ticket: self.ticket.take().ok_or(io::ErrorKind::PermissionDenied)?,
+                port: self.port.clone(),
+                instance: self.instance.unwrap(),
+                data: zeroize::Zeroizing::new(bytes.to_vec()),
+                reply,
+            })
+            .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|_| io::ErrorKind::TimedOut)?
+    }
     fn try_clone(&self) -> io::Result<Box<dyn PortIo>> {
         // 克隆共享同一 Arc 与命令通道:读句柄只读、写句柄只写,两句柄见同一底层流
         Ok(Box::new(RemotePortIo {
+            instance: self.instance,
+            ticket: None,
             shared: Arc::clone(&self.shared),
             cmd_tx: self.cmd_tx.clone(),
             inner: std::sync::Arc::clone(&self.inner),

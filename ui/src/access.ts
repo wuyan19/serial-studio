@@ -31,7 +31,7 @@ export interface PublicAccessStatus {
 
 export const DEFAULT_ACCESS_PORT = 18702;
 export const HTTP_ACCESS_WARNING = "HTTP 会明文传输验证码、会话和终端数据，仅适用于可信局域网。";
-export type DesktopAccessMode = "legacy" | "https" | "http";
+export type DesktopAccessMode = "legacy" | "https" | "http" | "wss";
 
 export function validAccessPort(port: number): boolean {
   return Number.isInteger(port) && port > 0 && port <= 65535;

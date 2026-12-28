@@ -167,6 +167,7 @@ export interface RemoteDevice {
   nickname?: string;
   securePort?: number;
   verifyHttp?: boolean;
+  tlsOnly?: boolean;
 }
 
 /** SSH 设备认证方式。密码以明文随注册表保存；UI 永不回显已存密码（编辑留空 = 不变）。 */

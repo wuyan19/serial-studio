@@ -14,6 +14,7 @@ name = "ss-server"
 path = "src/main.rs"
 
 [dependencies]
+ss-credentials.workspace = true
 ss-core = { workspace = true }
 ss-device = { workspace = true }
 tokio = { workspace = true }
@@ -40,8 +41,13 @@ rust-embed = "8"
 mime_guess = "2"
 russh = { version = "0.64.1", default-features = false, features = ["ring", "flate2", "rsa"] }
 
+zeroize = "1"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 rand = { version = "0.10", features = ["thread_rng"] }
 # ssh files 的 unix 专属集成测试（tests/ssh_files_fallback.rs，#![cfg(unix)]）需要
 russh-sftp = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = {version = "0.61", features = ["Win32_Security_Credentials","Win32_Graphics_Gdi"]}

@@ -2,8 +2,7 @@
 //!
 //! 与 remotes_store 同构：进程内锁串行化 fs、损坏回退空、全量覆盖写。
 //! 字段 serde 用 camelCase 与前端 TS `SshHost` 对齐（WS 线上 JSON 直通）。
-//! 凭据（密码/密钥路径）存于此文件——明文落盘是设计决策（见 docs/ssh-support-design.md
-//! 的安全边界），UI 有明示；后续可升级系统 keychain。
+//! 工作台密码由系统凭据库管理，旧 Password 仅用于兼容读取和本地录入。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -14,16 +13,30 @@ use std::sync::Mutex;
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// 认证方式（判别联合，线上 tag="type"、字段 camelCase——与前端 TS 对齐）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "type",
     rename_all = "lowercase",
     rename_all_fields = "camelCase"
 )]
 pub enum SshAuthRecord {
-    Key { key_path: String },
+    Key {
+        key_path: String,
+    },
     Agent,
-    Password { password: String },
+    Password {
+        password: String,
+    },
+    Credential {
+        credential_id: String,
+        fingerprint: String,
+    },
+}
+
+impl std::fmt::Debug for SshAuthRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(super::session::auth_label(self))
+    }
 }
 
 /// 端点定义：设备上一个可打开的会话目标（v1 仅 shell）。
@@ -101,12 +114,26 @@ pub fn load() -> Vec<SshHostRecord> {
         .unwrap_or_default()
 }
 
+pub(super) fn validate_file() -> Result<(), String> {
+    let path = hosts_file(&crate::config::config_dir().ok_or("无法定位配置目录")?);
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(bytes) if serde_json::from_slice::<Vec<SshHostRecord>>(&bytes).is_ok() => Ok(()),
+        _ => Err("SSH 注册表损坏或不可读，拒绝覆盖".into()),
+    }
+}
+
 /// 全量写 ssh_hosts.json（内存权威整张覆盖，前端 save 全量）。
 pub fn save(list: &[SshHostRecord]) -> Result<(), String> {
     let _g = LOCK.lock().expect("ssh store lock poisoned");
     let dir = crate::config::config_dir().ok_or("无法定位配置目录")?;
     let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(hosts_file(&dir), json).map_err(|e| format!("写入 ssh_hosts.json 失败: {e}"))
+    let tmp = dir.join(format!(".ssh-{}.tmp", uuid::Uuid::new_v4()));
+    let result = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, hosts_file(&dir)));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result.map_err(|e| format!("写入 ssh_hosts.json 失败: {e}"))
 }
 
 /// 已信任的服务器指纹表：`host:port` → `SHA256:...`（TOFU，见 session.rs）。
@@ -139,6 +166,25 @@ pub fn known_fingerprint(host: &str, port: u16) -> Option<String> {
     load_known_hosts_locked()
         .get(&known_host_key(host, port))
         .cloned()
+}
+
+/// First enrollment cannot silently replace an existing pin.
+pub fn trust_first(host: &str, port: u16, fp: &str) -> Result<(), String> {
+    let _g = LOCK.lock().unwrap();
+    let mut map = load_known_hosts_locked();
+    let key = known_host_key(host, port);
+    if let Some(old) = map.get(&key) {
+        return if old == fp {
+            Ok(())
+        } else {
+            Err("主机指纹已变化".into())
+        };
+    }
+    if !fp.starts_with("SHA256:") {
+        return Err("无效指纹".into());
+    }
+    map.insert(key, fp.into());
+    save_known_hosts(&map)
 }
 
 /// 记住指纹（TOFU 首连 / 显式信任）。

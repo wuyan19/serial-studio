@@ -64,7 +64,9 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+                .add_directive("russh=warn".parse().unwrap())
+                .add_directive("tauri::ipc=warn".parse().unwrap()),
         )
         .init();
 
@@ -576,17 +578,119 @@ async fn resolve_device(
 async fn ssh_list(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<ss_server::ssh::SshHostRecord>, String> {
-    Ok(state.ssh.registry_snapshot())
+    Ok(ss_server::ssh::managed::summary(state.ssh.registry_snapshot()))
+}
+
+#[tauri::command]
+async fn ssh_login_probe(window: tauri::WebviewWindow, host: String, port: u16, legacy: bool) -> Result<String, String> {
+    require_access_admin(&window)?;
+    let record = ss_server::ssh::SshHostRecord {
+        host, port, allow_legacy_mac: legacy, id: String::new(), username: String::new(),
+        auth: ss_server::ssh::SshAuthRecord::Agent, endpoints: vec![], nickname: None,
+    };
+    let fp = ss_server::ssh::session::probe_key(&record).await?;
+    if ss_server::ssh::store::known_fingerprint(&record.host, port).is_some_and(|old|old!=fp) {
+        return Err("指纹与已信任记录不同，请先手动检查主机".into());
+    }
+    Ok(fp)
+}
+
+#[tauri::command]
+fn interactive_answer(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    decision: String,
+    answer: ss_server::interactive::Answer,
+) -> Result<(), String> {
+    require_access_admin(&window)?;
+    ss_server::interactive::answer(&state, &id, &decision, answer)
+}
+
+#[tauri::command]
+fn interactive_credentials(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    edit: ss_server::interactive::Edit,
+) -> Result<serde_json::Value, String> {
+    require_access_admin(&window)?;
+    ss_server::interactive::manage(&state, edit)
+}
+
+#[tauri::command]
+fn credential_requests(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<serde_json::Value>, String> {
+    require_access_admin(&window)?;
+    Ok(ss_server::auth::pending(&state))
+}
+
+#[tauri::command]
+async fn credential_decide(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    decision: String,
+) -> Result<(), String> {
+    require_access_admin(&window)?;
+    ss_server::auth::decide(&state, &id, &decision)
+}
+
+#[tauri::command]
+fn copy_ssh_credential(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    host_id: String,
+    fingerprint: String,
+    target: String,
+    source: String,
+    name: String,
+) -> Result<(), String> {
+    require_access_admin(&window)?;
+    let r = state
+        .ssh
+        .registry_snapshot()
+        .into_iter()
+        .find(|r| r.id == host_id)
+        .ok_or("设备不存在")?;
+    if target != format!("{}@{}:{}", r.username, r.host, r.port) {
+        return Err("设备已变化".into());
+    }
+    ss_server::ssh::vault::copy_to_global(&r, &fingerprint, &source, name)
+}
+
+#[tauri::command]
+fn sudo_credential(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, host_id: String, action: String,
+    fingerprint: Option<String>, password: Option<String>, target: Option<String>) -> Result<serde_json::Value, String> {
+    require_access_admin(&window)?;
+    let r = state.ssh.registry_snapshot().into_iter().find(|r|r.id==host_id).ok_or("设备不存在")?;
+    let key = format!("{}@{}:{}",r.username,r.host,r.port);
+    let fp = ss_server::ssh::store::known_fingerprint(&r.host,r.port).ok_or("请先测试 SSH 连接并核验主机指纹")?;
+    if action != "status" {
+        if target.as_ref()!=Some(&key) || fingerprint.as_ref()!=Some(&fp){ return Err("设备已变化，请重新打开".into()) }
+        let value=match action.as_str(){
+            "save"=>Some(password.ok_or("缺少密码")?),
+            "delete"=>None,
+            _=>return Err("未知操作".into()),
+        };
+        ss_server::auth::revoke(&state,None);
+        ss_server::ssh::vault::set_sudo(&r,&fp,value)?;
+    }
+    Ok(serde_json::json!({"login":matches!(r.auth,ss_server::ssh::SshAuthRecord::Credential{..}),"configured":ss_server::ssh::vault::sudo_configured(&r),"target":key,"fingerprint":fp}))
 }
 
 /// SSH 注册表全量覆盖：先落盘（失败不动内存）再同步会话池，广播列表刷新。
 #[tauri::command]
 async fn ssh_save(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     hosts: Vec<ss_server::ssh::SshHostRecord>,
+    verified: Option<String>,
 ) -> Result<(), String> {
-    ss_server::ssh::store::save(&hosts)?;
-    state.ssh.update_registry(hosts);
+    require_access_admin(&window)?;
+    ss_server::auth::revoke(&state,None);
+    ss_server::ssh::managed::save(&state.ssh,hosts,true,verified.as_deref())?;
     let _ = state.meta_bus.send(());
     Ok(())
 }
@@ -648,11 +752,15 @@ async fn ssh_next_instance(
 /// 信任 SSH 服务器指纹(确认弹窗的"信任并连接"):直连记录即断。返回记录的指纹。
 #[tauri::command]
 async fn ssh_trust_host(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     host_id: String,
+    fingerprint: String,
 ) -> Result<String, String> {
-    let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.ssh.trust_host_key_blocking(&host_id))
+    require_access_admin(&window)?;
+    let record = state.ssh.registry_snapshot().into_iter().find(|r|r.id==host_id).ok_or("未知设备")?;
+    ss_server::auth::revoke(&state,None);
+    tokio::task::spawn_blocking(move || ss_server::ssh::session::trust_verified(record,Some(&fingerprint)))
         .await
         .map_err(|e| format!("join 错误: {e}"))?
 }
@@ -1365,6 +1473,13 @@ fn run_gui() {
             set_port_alias,
             ssh_list,
             ssh_save,
+            interactive_answer,
+            interactive_credentials,
+            credential_requests,
+            ssh_login_probe,
+            credential_decide,
+            copy_ssh_credential,
+            sudo_credential,
             resolve_device,
             ssh_test,
             ssh_files,
