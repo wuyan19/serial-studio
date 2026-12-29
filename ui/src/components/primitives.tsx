@@ -68,6 +68,9 @@ export function useDialogKeys({ onClose, onEnter }: { onClose: () => void; onEnt
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (dialogStack[dialogStack.length - 1] !== id) return; // 非栈顶:让位
+      // 嵌套编辑区可接管快捷键，独立按钮保留原生回车行为。
+      if (e.target instanceof Element && e.target.closest("[data-own-dialog-keys]")) return;
+      if (e.key === "Enter" && e.target instanceof Element && e.target.closest("[data-own-enter], [data-native-controls] button, [data-native-controls] select")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();

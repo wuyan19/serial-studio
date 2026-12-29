@@ -96,7 +96,16 @@ pub async fn run(
         .await
         .map_err(|_| "channel_failed")?;
     let marker = format!("SS-{}:", uuid::Uuid::new_v4());
-    let mut secret = vault::read(r, fp, "sudo").ok();
+    let mut secret = match &r.sudo {
+        Some(binding) if binding.fingerprint != fp => return Err("trust_changed"),
+        Some(binding) => Some(
+            vault::registry()
+                .and_then(|reg| reg.resolve_for(&binding.id, ss_credentials::Purpose::Sudo))
+                .map_err(|_| "sudo_denied")?
+                .into_protected(),
+        ),
+        None => vault::read(r, fp, "sudo").ok(),
+    };
     let cmd = if secret.is_some() {
         format!("/usr/bin/sudo -k -S -p '{marker}' -- {command}")
     } else {

@@ -20,6 +20,7 @@ russh-sftp = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-native-certs = "0.8"
 dirs = "6"
+glob = "0.3"
 hex = "0.4"
 if-addrs = "0.15"
 socket2 = "0.6"

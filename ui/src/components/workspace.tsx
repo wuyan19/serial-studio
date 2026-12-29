@@ -11,7 +11,7 @@ export type WorkspacePanel = "ports" | "macros" | "scripts";
 
 export function WorkspaceSidebar({
   panel, onPanel, showScripts, counts, running, failed, query,
-  onQuery, onNew, onRemote, onShare, width, collapsed, tools, moreItems, view, onRefresh, children,
+  onQuery, onNew, onRemote, remoteLabel = "添加远程设备", onShare, width, collapsed, tools, moreItems, view, onRefresh, children,
 }: {
   panel: WorkspacePanel;
   onPanel: (panel: WorkspacePanel) => void;
@@ -23,6 +23,7 @@ export function WorkspaceSidebar({
   onQuery: (query: string) => void;
   onNew: () => void;
   onRemote?: () => void;
+  remoteLabel?: string;
   onShare: () => void;
   width: number;
   collapsed: boolean;
@@ -78,7 +79,7 @@ export function WorkspaceSidebar({
         </nav>
         <div className="sidebar__rail-footer">
           <button className="workspace-footer-action" onClick={onShare} title="分享当前设备" aria-label="分享当前设备"><IconShare /></button>
-          {onRemote && <button className="workspace-footer-action" onClick={onRemote} title="添加远程设备" aria-label="添加远程设备"><IconGlobe /></button>}
+          {onRemote && <button className="workspace-footer-action" onClick={onRemote} title={remoteLabel} aria-label={remoteLabel}><IconGlobe /></button>}
           {tools}
         </div>
       </div>
@@ -140,7 +141,7 @@ export function WorkspaceSettingsMenu({ onOpen }: { onOpen: (category: SettingsC
   );
 }
 
-export function ConnectionLauncher({ onSerial, onSsh, onClose }: { onSerial: () => void; onSsh: () => void; onClose: () => void }) {
+export function ConnectionLauncher({ onSerial, onSsh, onClose, local }: { local?: boolean; onSerial: () => void; onSsh: () => void; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   useEscClose(onClose);
   useDialogA11y(ref);
@@ -149,7 +150,7 @@ export function ConnectionLauncher({ onSerial, onSsh, onClose }: { onSerial: () 
       <h3 className="dialog__title">新建连接</h3><p className="dialog__hint">选择连接类型</p>
       <div className="workspace-connection-options">
         <button onClick={onSerial}><IconPlug /><span><strong>串口</strong><small>选择本地或远程设备的可用端口</small></span></button>
-        <button onClick={onSsh}><IconSsh /><span><strong>SSH</strong><small>添加、管理 SSH 主机或打开终端</small></span></button>
+        <button onClick={onSsh}>{local ? <IconLink /> : <IconSsh />}<span><strong>{local ? "设备与连接" : "SSH"}</strong><small>{local ? "管理 SSH 和 Serial Studio 远程服务" : "添加、管理 SSH 主机或打开终端"}</small></span></button>
       </div>
       <div className="btn-row"><button className="btn btn--ghost" onClick={onClose}>取消</button></div>
     </div>

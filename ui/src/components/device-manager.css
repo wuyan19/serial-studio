@@ -1,0 +1,149 @@
+.dm.dialog {
+  min-width: 0;
+  max-width: 96vw;
+  max-height: 94vh;
+}
+.dm.dlg-settings--compact {
+  width: min(860px, 96vw);
+  height: min(626px, 92vh);
+}
+.dm .dm-nav {
+  flex: 0 0 29%;
+  min-width: 202px;
+  padding: 12px 8px;
+  overflow: hidden;
+}
+.dm-tools, .dm-line, .dm-actions, .dm-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dm-tools { margin: 0 4px 6px; }
+.dm .dm-create {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  margin: 0 4px 8px;
+  font-size: var(--fs-sm);
+}
+.dm-create svg { width: 14px; height: 14px; }
+.dm-context { margin: 0 0 8px; color: var(--ink-dim); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.dm .dialog__divider { margin-inline: 0; }
+.dm .field, .dm .field-select, .dm-items, .dm-main, .dm-body { min-width: 0; }
+.dm-items {
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dm-items .dlg-settings__toc-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  padding: 9px 12px;
+  flex: none;
+}
+.dm-items .dlg-settings__toc-item > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.dm small, .dm .dialog__hint {
+  font-size: var(--fs-sm);
+  color: var(--ink-dim);
+}
+.dm .dm-pane { padding: 22px 26px; }
+.dm-body {
+  border: 0;
+  margin: 0 auto;
+  padding: 0;
+  max-width: 700px;
+}
+.dm-heading h3 {
+  font-size: var(--fs-lg);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.dm-rows {
+  border-block: 1px solid var(--hairline);
+  margin: 16px 0;
+}
+.dm-connection {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  padding: 18px 0;
+  overflow-wrap: anywhere;
+}
+.dm-connection + .dm-connection { border-top: 1px solid var(--hairline-soft); }
+.dm-symbol { color: var(--ink-dim); padding-top: 2px; }
+.dm-symbol svg { width: 18px; height: 18px; }
+.dm-line { flex-wrap: wrap; justify-content: space-between; }
+.dm-line strong { font-weight: 550; }
+.dm [data-state="ok"] { color: var(--rx); }
+.dm [role="alert"], .dm [data-state="fail"], .dm .dm-danger { color: var(--danger); }
+.dm [role="alert"] { font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.dm-main strong { user-select: text; margin-bottom: 4px; }
+.dm-actions { margin-top: 12px; flex-wrap: wrap; }
+.dm-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.dm-actions svg { width: 14px; height: 14px; }
+.dm-extra { margin-top: 4px; }
+.dm .dialog__title {
+  margin-bottom: 18px;
+  font: 600 var(--fs-lg) var(--font-ui);
+  color: var(--ink);
+  letter-spacing: normal;
+}
+.dm-field {
+  display: grid;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  margin: 14px 0;
+}
+.dm .seg { flex-wrap: wrap; }
+.dm button:focus-visible { outline: var(--focus-outline); outline-offset: -2px; }
+.dm .btn-row { flex-wrap: wrap; }
+.dm .btn { white-space: nowrap; }
+@media (max-width: 720px) {
+  .dm .dlg-settings__body { flex-direction: column; }
+  .dm .dm-nav {
+    flex: none;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    border: none;
+    border-bottom: 1px solid var(--hairline);
+    padding: 8px;
+  }
+  .dm .dm-nav { display: grid; grid-template-columns: minmax(0,1fr) auto; }
+  .dm .dm-create { margin-bottom: 4px; }
+  .dm .dm-items { grid-column: 1 / -1; }
+  .dm .dm-nav:has(.dm-tools input:disabled) { display: none; }
+  .dm-tools { margin: 0 2px 4px; }
+  .dm-items { flex-direction: row; }
+  .dm-items .dlg-settings__toc-item { width: auto; max-width: 75vw; }
+  .dm .dm-pane { padding: 15px; }
+}
+@media (max-width: 440px) {
+  .dm .row { flex-direction: column; align-items: stretch; gap: 4px; }
+  .dm .row > .field, .dm .row > .field-select { flex: auto; width: 100%; }
+  .dm .dm-connection { gap: 7px; }
+  .dm .dm-actions { gap: 3px; }
+  .dm-actions .btn { padding-inline: 7px; }
+}
+
+.dm-section { border-top: 1px solid var(--hairline); padding: 14px 0 6px; margin-top: 12px; }
+.dm-section > .dm-line > .dm-actions { margin: 0; }
+.dm-section .dm-connection { padding: 12px 0; }
+.dm-heading + .dm-context { margin: 7px 0 18px; user-select: text; }
+.dm-choice { display: flex; gap: 8px; padding: 10px 0; overflow-wrap: anywhere; }
+.dm-review { padding: 10px; background: var(--hairline-soft); }
+.dm .dm-field { grid-template-columns: minmax(0,1fr); }

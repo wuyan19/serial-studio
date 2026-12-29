@@ -69,6 +69,7 @@ impl SshChannelConfig {
     /// allow_legacy_mac 透传（老交换机兼容开关，与 serial-studio 同语义）。
     pub fn to_host_record(&self) -> ss_server::ssh::SshHostRecord {
         ss_server::ssh::SshHostRecord {
+            sudo: None,
             allow_legacy_mac: self.allow_legacy_mac,
             id: self.id.clone(),
             host: self.host.trim().into(),
@@ -322,6 +323,9 @@ fn validate(input: &DeviceInput, self_id: Option<&str>, existing: &[Device]) -> 
                     ));
                 }
                 match &s.auth {
+                    ss_server::ssh::SshAuthRecord::Shared{..}|ss_server::ssh::SshAuthRecord::Encrypted{..}|ss_server::ssh::SshAuthRecord::Credential{..}|ss_server::ssh::SshAuthRecord::Config{..}|ss_server::ssh::SshAuthRecord::Auto{..}=>{
+                        errors.push("仅本机 SSH 设备编辑器可配置此认证方式".into());
+                    }
                     ss_server::ssh::SshAuthRecord::Key { key_path }
                         if key_path.trim().is_empty() =>
                     {

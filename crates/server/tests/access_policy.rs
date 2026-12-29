@@ -220,6 +220,7 @@ impl Fixture {
 
 fn ssh_host(id: &str, alias: Option<&str>) -> SshHostRecord {
     SshHostRecord {
+        sudo: None,
         allow_legacy_mac: false,
         id: id.into(),
         nickname: None,

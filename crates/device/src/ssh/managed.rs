@@ -9,7 +9,25 @@ fn same(a: &Host, b: &Host) -> bool {
     a.id == b.id && a.host == b.host && a.port == b.port && a.username == b.username
 }
 
+pub fn local_only(r: &Host) -> bool {
+    r.sudo.is_some() || !matches!(r.auth, Auth::Key { .. } | Auth::Agent)
+}
 pub fn summary(mut hosts: Vec<Host>) -> Vec<Host> {
+    for r in &mut hosts {
+        r.sudo = None;
+        match r.auth {
+            Auth::Shared { .. } | Auth::Encrypted { .. } => {
+                r.auth = Auth::Password {
+                    password: String::new(),
+                }
+            }
+            Auth::Config { .. } | Auth::Auto { .. } => r.auth = Auth::Agent,
+            _ => {}
+        }
+    }
+    desktop_summary(hosts)
+}
+pub fn desktop_summary(mut hosts: Vec<Host>) -> Vec<Host> {
     for r in &mut hosts {
         if matches!(r.auth, Auth::Credential { .. } | Auth::Password { .. }) {
             r.auth = Auth::Password {
@@ -45,6 +63,40 @@ fn commit(old: &[Host], mut hosts: Vec<Host>, verified: Option<&str>) -> Result<
                 && previous.is_none_or(|p| p.auth != r.auth)
             {
                 return Err("禁止导入凭据引用".into());
+            }
+            if r.sudo.is_some() && previous.and_then(|p| p.sudo.as_ref()) != r.sudo.as_ref() {
+                let binding = r.sudo.as_mut().unwrap();
+                vault::registry()?.permitted(&binding.id, ss_credentials::Purpose::Sudo)?;
+                let fp = verified.ok_or("请先核验 sudo 主机指纹")?;
+                store::trust_first(&r.host, r.port, fp)?;
+                binding.fingerprint = fp.to_owned();
+            }
+            if previous.is_none_or(|p| p.auth != r.auth) {
+                use ss_credentials::Purpose;
+                match &r.auth {
+                    Auth::Config { alias } => {
+                        super::profile::checked(alias, r)?;
+                    }
+                    Auth::Shared { credential_id, .. } | Auth::Encrypted { credential_id, .. } => {
+                        let purpose = if matches!(r.auth, Auth::Shared { .. }) {
+                            Purpose::Login
+                        } else {
+                            Purpose::KeyPassphrase
+                        };
+                        vault::registry()?.permitted(credential_id, purpose)?;
+                        let fp = verified.ok_or("请先核验主机指纹")?;
+                        store::trust_first(&r.host, r.port, fp)?;
+                        if vault::fingerprint(r)? != fp {
+                            return Err("指纹已变更".into());
+                        }
+                        if let Auth::Shared { fingerprint, .. }
+                        | Auth::Encrypted { fingerprint, .. } = &mut r.auth
+                        {
+                            *fingerprint = fp.into();
+                        }
+                    }
+                    _ => {}
+                }
             }
             match &mut r.auth {
                 Auth::Password { password } if password.is_empty() => {
@@ -100,15 +152,121 @@ pub(super) fn load() -> Vec<Host> {
         .iter()
         .any(|r| matches!(r.auth, Auth::Password { .. }))
     {
-        return hosts;
+        return upgrade(hosts);
     }
     match commit(&hosts, hosts.clone(), None) {
-        Ok(saved) => saved,
+        Ok(saved) => upgrade(saved),
         Err(_) => {
             tracing::error!("SSH 密码迁移失败，已禁用旧密码。检查凭据库和主机指纹");
             summary_legacy(hosts)
         }
     }
+}
+
+// Persist the new index and SSH references before removing legacy Windows entries.
+// On failure the old binding remains usable. Never infer sharing from equal secrets.
+fn upgrade(hosts: Vec<Host>) -> Vec<Host> {
+    use ss_credentials::{Purpose, SensitiveInput};
+    let Ok(reg) = vault::registry() else {
+        return hosts;
+    };
+    let mut next = hosts.clone();
+    let mut created = vec![];
+    for r in &mut next {
+        let Ok(fp) = vault::fingerprint(r) else {
+            continue;
+        };
+        let mut sources = Vec::new();
+        if let Auth::Credential {
+            credential_id,
+            fingerprint,
+        } = &r.auth
+        {
+            if fingerprint == &fp {
+                sources.push((credential_id.clone(), Purpose::Login, "登录"))
+            }
+        }
+        if r.sudo.is_none() {
+            sources.push(("sudo".into(), Purpose::Sudo, "sudo"))
+        }
+        for (key, purpose, label) in sources {
+            let Ok(mut raw) = vault::read(r, &fp, &key) else {
+                continue;
+            };
+            let Ok(secret) = SensitiveInput::new(std::mem::take(&mut raw)) else {
+                continue;
+            };
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let name = format!(
+                "SSH {} {} {}",
+                r.host.chars().take(24).collect::<String>(),
+                label,
+                &suffix[..8]
+            );
+            let Ok(row) = reg.save_for(
+                None,
+                name,
+                String::new(),
+                true,
+                Some(&secret),
+                Some(vec![purpose]),
+            ) else {
+                continue;
+            };
+            created.push((row.id.clone(), r.clone(), fp.clone(), key));
+            if purpose == Purpose::Login {
+                r.auth = Auth::Shared {
+                    credential_id: row.id,
+                    fingerprint: fp.clone(),
+                };
+            } else {
+                r.sudo = Some(store::SudoRef {
+                    id: row.id,
+                    fingerprint: fp.clone(),
+                });
+            }
+        }
+    }
+    if created.is_empty() {
+        return hosts;
+    }
+    if store::save(&next).is_err() {
+        for (id, _, _, _) in created {
+            let _ = reg.delete(&id);
+        }
+        return hosts;
+    }
+    for (_, r, fp, key) in created {
+        if vault::remove(&r, &fp, &key).is_err() {
+            tracing::warn!("旧 SSH 凭据清理失败")
+        }
+    }
+    next
+}
+
+pub fn references(manager: &SshManager) -> Vec<(String, ss_credentials::Purpose, String)> {
+    use ss_credentials::Purpose;
+    let mut out = vec![];
+    for host in manager.registry_snapshot() {
+        let label = host.label();
+        match host.auth {
+            Auth::Shared { credential_id, .. } => {
+                out.push((credential_id, Purpose::Login, label.clone()))
+            }
+            Auth::Encrypted { credential_id, .. } => {
+                out.push((credential_id, Purpose::KeyPassphrase, label.clone()))
+            }
+            _ => {}
+        }
+        if let Some(binding) = host.sudo {
+            out.push((binding.id, Purpose::Sudo, label))
+        }
+    }
+    out
+}
+pub fn with_registry_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _lock = EDIT.lock().unwrap();
+    f()
 }
 
 fn summary_legacy(mut hosts: Vec<Host>) -> Vec<Host> {
@@ -137,13 +295,10 @@ pub fn save(
         return Err("管理接口不接受外部凭据引用".into());
     }
     if !desktop
-        && (hosts
-            .iter()
-            .any(|r| matches!(r.auth, Auth::Password { .. } | Auth::Credential { .. }))
-            || old.iter().any(|r| {
-                matches!(r.auth, Auth::Password { .. } | Auth::Credential { .. })
-                    || vault::sudo_configured(r)
-            }))
+        && (hosts.iter().any(local_only)
+            || old
+                .iter()
+                .any(|r| local_only(r) || vault::sudo_configured(r)))
     {
         return Err("含凭据的设备只能在本机主窗口管理".into());
     }
@@ -154,7 +309,23 @@ pub fn save(
     {
         return Err("请先确认登录主机指纹".into());
     }
+    let enrollments = hosts
+        .iter()
+        .filter(|r| {
+            (r.sudo.is_some() && !old.iter().any(|o| same(o, r) && o.sudo == r.sudo))
+                || match &r.auth {
+                    Auth::Password { password } => !password.is_empty(),
+                    Auth::Shared { .. } | Auth::Encrypted { .. } => {
+                        !old.iter().any(|o| same(o, r) && o.auth == r.auth)
+                    }
+                    _ => false,
+                }
+        })
+        .count();
+    if enrollments > 1 {
+        return Err("每次只能核验一台 SSH 设备".into());
+    }
     let saved = commit(&old, hosts, verified)?;
-    manager.update_registry(saved);
+    manager.update_registry(upgrade(saved));
     Ok(())
 }

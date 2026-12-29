@@ -5519,6 +5519,7 @@ version = "0.25.1"
 dependencies = [
  "dirs",
  "futures-util",
+ "glob",
  "hex",
  "if-addrs",
  "russh",

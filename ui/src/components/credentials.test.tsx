@@ -2,10 +2,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Approvals, InteractiveCredentials, SudoCredential } from "./credentials";
+import { Approvals, InteractiveCredentials, CredentialPicker } from "./credentials";
 import { tauriInvoke } from "../lib";
+import { SshEditDialog } from "./dialogs";
 
-vi.mock("../lib", () => ({ tauriInvoke: vi.fn() }));
+vi.mock("../lib", () => ({ tauriInvoke: vi.fn(), getMode: () => "local" }));
 
 let root: Root;
 let container: HTMLElement;
@@ -35,22 +36,56 @@ it("only offers a single approval for unverified clients and sends the frozen re
   expect(tauriInvoke).toHaveBeenLastCalledWith("credential_decide", { id: "request-id", decision: "once" });
 });
 
-it("never renders a stored value or a backend error containing a secret", async () => {
-  vi.mocked(tauriInvoke).mockResolvedValueOnce({ configured: true, target: "test@example.local:22", fingerprint: "pin" });
-  await act(async () => root.render(<SudoCredential hostId="host" />));
-  const input = container.querySelector<HTMLInputElement>("input")!;
-  expect(input.type).toBe("password");
-  expect(input.value).toBe("");
-  const sentinel = crypto.randomUUID();
-  vi.mocked(tauriInvoke).mockRejectedValueOnce(new Error(sentinel));
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, sentinel);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+it("filters the picker by usage and creates an SSH-only credential", async () => {
+  const editing = vi.fn(), change = vi.fn();
+  const rows = [{id:"a", name:"ssh-login", purposes:["login"]}, {id:"b", name:"interactive", purposes:["interactive"]}];
+  vi.mocked(tauriInvoke).mockResolvedValueOnce({credentials: rows});
+  await act(async () => root.render(<CredentialPicker purpose="login" value="" onChange={change} onEditing={editing} />));
+  expect(container.textContent).toContain("ssh-login");
+  expect(container.textContent).not.toContain("interactive");
   await act(async () => container.querySelector<HTMLButtonElement>("button")!.click());
-  expect(container.textContent).toContain("无法访问凭据");
-  expect(container.innerHTML.includes(sentinel)).toBe(false);
-  expect(input.value).toBe("");
+  expect(editing).toHaveBeenLastCalledWith(true);
+  const secret = crypto.randomUUID();
+  await act(async () => {
+    for (const input of container.querySelectorAll("input")) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")!.set!.call(input,input.type==="password" ? secret : "new");
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+    }
+  });
+  vi.mocked(tauriInvoke).mockResolvedValueOnce({credentials: [...rows, {id:"c", name:"new", purposes:["login"]}]});
+  await act(async () => container.querySelector<HTMLButtonElement>(".btn--primary")!.click());
+  expect(change).toHaveBeenCalledWith("c");
+  expect(editing).toHaveBeenLastCalledWith(false);
+  expect(container.innerHTML.includes(secret)).toBe(false);
+  expect(tauriInvoke).toHaveBeenLastCalledWith("interactive_credentials", {edit:expect.objectContaining({purposes:["login"], require_confirmation:true})});
+});
+
+it("saves a live Host reference or imports all identities without copying secrets", async () => {
+  const onCommit = vi.fn();
+  const profile = { host: "server.local", username: "demo", port: 2200, keys: ["/a", "/b"], identitiesOnly: true };
+  vi.mocked(tauriInvoke).mockImplementation(async (cmd, args) =>
+    cmd === "ssh_profiles" ? (args?.alias ? profile : ["lab"]) : { credentials: [] });
+  await act(async () => root.render(<SshEditDialog
+    host={{id:"lab",host:"previous.local",username:"demo",port:22,auth:{type:"agent"},endpoints:[]}}
+    existing={[]} onCommit={onCommit} onClose={() => {}} />));
+  async function click(label: string) {
+    await act(async () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === label)!.click());
+  }
+  await click("本机 SSH Config");
+  const select = container.querySelector<HTMLSelectElement>('select[aria-label="Host"]')!;
+  await act(async () => {
+    select.value = "lab";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await click("保存");
+  expect(onCommit).toHaveBeenLastCalledWith(expect.objectContaining({
+    host: profile.host, port: profile.port, auth: {type:"config",alias:"lab"},
+  }), false);
+  await click("导入为手动配置");
+  await click("保存");
+  expect(onCommit).toHaveBeenLastCalledWith(expect.objectContaining({
+    host: profile.host, port: profile.port, auth: {type:"auto",keys:profile.keys,identitiesOnly:true},
+  }), false);
 });
 
 it("approves an existing password once without a second handoff", async () => {

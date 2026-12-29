@@ -43,6 +43,7 @@ pub fn ssh_with_entries() -> Arc<SshManager> {
     let m = SshManager::empty();
     m.update_registry(vec![
         SshHostRecord {
+            sudo: None,
             allow_legacy_mac: false,
             id: "ssh-x1".into(),
             host: "192.0.2.70".into(),
@@ -59,6 +60,7 @@ pub fn ssh_with_entries() -> Arc<SshManager> {
             }],
         },
         SshHostRecord {
+            sudo: None,
             allow_legacy_mac: false,
             id: "ssh-x2".into(),
             host: "192.0.2.71".into(),

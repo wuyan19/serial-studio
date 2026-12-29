@@ -4,142 +4,70 @@ import { tauriInvoke } from "../lib";
 import { IconLock, IconPlus, IconChevronRight, IconTrash } from "../icons";
 import { ConfigRow } from "./primitives";
 import "./credentials.css";
-type Binding = { target: string; fingerprint: string; configured: boolean; login?: boolean };
-
-export function SudoCredential({ hostId }: { hostId: string }) {
-  const [binding, setBinding] = useState<Binding>();
-  const [copyName, setCopyName] = useState("");
-  const copy = async (source: "sudo" | "login") => {
-    setBusy(true);
-    try {
-      await tauriInvoke("copy_ssh_credential", {
-        hostId,
-        target: binding?.target,
-        fingerprint: binding?.fingerprint,
-        source,
-        name: copyName.trim(),
-      });
-      setCopyName("");
-      setMessage("已创建全局副本，默认每次使用需要确认");
-    } catch {
-      setMessage("未能复制，请检查名称和主机指纹");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const [secret, setSecret] = useState("");
-  const [message, setMessage] = useState("");
+export type Purpose = "login" | "sudo" | "interactive" | "key_passphrase";
+const labelsByPurpose = { login: "SSH 登录", sudo: "sudo 提权", key_passphrase: "私钥解密", interactive: "Agent 交互式代填" };
+type Usage = [string, Purpose, string];
+export function CredentialPicker({ purpose, value, onChange, onEditing }: {
+  purpose: Purpose; value: string; onChange: (id: string) => void; onEditing: (active: boolean) => void;
+}) {
+  const [rows, setRows] = useState<Entry[]>([]);
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
-  const update = async (action: "status" | "save" | "delete") => {
-    setBusy(true);
-    try {
-      const info = await tauriInvoke<Binding>("sudo_credential", {
-        hostId,
-        action,
-        target: binding?.target,
-        fingerprint: binding?.fingerprint,
-        password: action === "save" ? secret : undefined,
-      });
-      setBinding(info);
-      setMessage(action === "status" ? "" : "凭据已更新，原授权已撤销");
-    } catch {
-      setMessage("无法访问凭据，请确认主机指纹及 Windows 凭据库状态");
-    } finally {
-      setSecret("");
-      setBusy(false);
-    }
-  };
+  const [error, setError] = useState("");
   useEffect(() => {
-    void update("status");
-  }, [hostId]);
-  return (
-    <details className="cred-sudo" onKeyDown={(e) => e.stopPropagation()}>
-      <summary>
-        Agent 提权 · sudo <span>{binding?.configured ? "已绑定" : "未绑定"}</span>
-      </summary>
-      <fieldset className="cred-fields" disabled={busy}>
-        {binding && (
-          <>
-            <p className="dialog__hint cred-pin">
-              {binding.target} · {binding.fingerprint}
-            </p>
-            <div className="cred-inline">
-              <input
-                className="field"
-                type="password"
-                aria-label="sudo 密码"
-                autoComplete="new-password"
-                placeholder={binding.configured ? "输入新密码" : "未设置时仅尝试免密 sudo"}
-                value={secret}
-                onChange={(e) => setSecret(e.target.value)}
-              />
-              <button
-                type="button"
-                className="mini-btn"
-                disabled={!secret}
-                onClick={() => void update("save")}
-              >
-                立即保存
-              </button>
-              {binding.configured && (
-                <button
-                  type="button"
-                  className="mini-btn mini-btn--danger"
-                  onClick={() => void update("delete")}
-                >
-                  删除
-                </button>
-              )}
-            </div>
-            <p className="dialog__hint">
-              独立保存至 Windows 凭据库。仅对受信任的账号启用，能修改该账号登录脚本的人可能截获密码。
-            </p>
-            {(binding.login || binding.configured) && (
-              <details>
-                <summary>复制到全局密码管理器</summary>
-                <p className="dialog__hint">
-                  新副本可由 Agent 在任意可写终端申请使用。原有凭据保持独立，修改或删除时不联动。
-                </p>
-                <div className="cred-inline">
-                  <input
-                    className="field"
-                    placeholder="新的全局名称"
-                    value={copyName}
-                    onChange={(e) => setCopyName(e.target.value)}
-                  />
-                  {binding.login && (
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      disabled={!copyName.trim()}
-                      onClick={() => void copy("login")}
-                    >
-                      复制登录密码
-                    </button>
-                  )}
-                  {binding.configured && (
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      disabled={!copyName.trim()}
-                      onClick={() => void copy("sudo")}
-                    >
-                      复制 sudo 密码
-                    </button>
-                  )}
-                </div>
-              </details>
-            )}
-          </>
-        )}
-        {message && (
-          <p role="status" className="dialog__hint">
-            {message}
-          </p>
-        )}
-      </fieldset>
-    </details>
-  );
+    let current = true;
+    manage({ action: "list" }).then(info => {
+      if (current) setRows(info.credentials);
+    }).catch(() => { if (current) setError("无法读取密码管理器"); });
+    return () => { current = false; };
+  }, []);
+  useEffect(() => {
+    if (!adding) return;
+    onEditing(true);
+    return () => onEditing(false);
+  }, [adding, onEditing]);
+  const close = () => { setPassword(""); setName(""); setAdding(false); setError(""); };
+  const create = async () => {
+    setBusy(true);
+    setPassword("");
+    try {
+      const info = await manage({ action: "save", name: name.trim(), password, purposes: [purpose], require_confirmation: true });
+      const row = info.credentials.find(c => c.name === name.trim());
+      if (!row) throw new Error();
+      setRows(info.credentials);
+      onChange(row.id);
+      close();
+    } catch {
+      setError("保存失败，请检查名称是否重复及凭据库状态。");
+    } finally { setBusy(false); }
+  };
+  const choices = rows.filter(c => c.purposes?.includes(purpose));
+  return <div className="ssh-picker">
+    <div className="cred-inline" data-own-enter="">
+      <select className="field-select" aria-label={labelsByPurpose[purpose]} value={value} disabled={adding}
+        onChange={e => onChange(e.target.value)}>
+        <option value="">{purpose === "login" ? "选择登录密码" : purpose === "sudo" ? "仅尝试免密 sudo" : "无需解密密码"}</option>
+        {value && !choices.some(c => c.id === value) && <option value={value}>引用不可用</option>}
+        {choices.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+      </select>
+      {!adding && <button data-own-enter="" type="button" className="btn btn--ghost" onClick={() => setAdding(true)}>新建</button>}
+    </div>
+    {adding && <fieldset data-own-dialog-keys="" disabled={busy} className="cred-fields" onKeyDown={e => {
+      if (e.key === "Escape" && !busy) close();
+    }}>
+      <legend>新建密码</legend>
+      <input autoFocus className="field" aria-label="密码名称" placeholder="密码名称" value={name} onChange={e => setName(e.target.value)} />
+      <input className="field" aria-label="新密码" type="password" autoComplete="new-password" placeholder="输入密码" value={password} onChange={e => setPassword(e.target.value)} />
+      <p className="dialog__hint">立即保存到密码管理器，仅用于 {labelsByPurpose[purpose]}。取消设备编辑不会删除密码。</p>
+      <div className="cred-inline">
+        <button type="button" className="btn btn--ghost" onClick={close}>取消</button>
+        <button type="button" className="btn btn--primary" disabled={!password || !name.trim()} onClick={() => void create()}>保存密码</button>
+      </div>
+    </fieldset>}
+    {error && <p role="alert" className="cred-warning">{error}</p>}
+  </div>;
 }
 
 type Approval = {
@@ -260,10 +188,10 @@ export function Approvals() {
   );
 }
 
-type Entry = { id: string; name: string; description: string; require_confirmation: boolean };
+type Entry = { purposes?: Purpose[]; id: string; name: string; description: string; require_confirmation: boolean };
 type UnverifiedPolicy = { allow_list: boolean; allow_auto: boolean };
 const manage = (edit: Record<string, unknown>) =>
-  tauriInvoke<{ credentials: Entry[]; unverified: UnverifiedPolicy }>("interactive_credentials", { edit });
+  tauriInvoke<{ credentials: Entry[]; references?: Usage[]; unverified: UnverifiedPolicy }>("interactive_credentials", { edit });
 
 function Confirmation({ value, change }: { value: boolean; change: (value: boolean) => void }) {
   return (
@@ -286,6 +214,9 @@ export function InteractiveCredentials({ backRef }: { backRef?: React.Ref<() => 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [secret, setSecret] = useState("");
+  const [purposes, setPurposes] = useState<Purpose[]>(["interactive"]);
+  const [references, setReferences] = useState<Usage[]>([]);
+  const usage = references.filter(([ref]) => ref === id);
   const [confirm, setConfirm] = useState(true);
   const [policy, setPolicy] = useState<UnverifiedPolicy>();
   const [query, setQuery] = useState("");
@@ -308,6 +239,7 @@ export function InteractiveCredentials({ backRef }: { backRef?: React.Ref<() => 
     setId(row?.id);
     setName(row?.name ?? "");
     setDescription(row?.description ?? "");
+    setPurposes(row?.purposes ?? ["interactive"]);
     setConfirm(row?.require_confirmation ?? true);
     setSecret("");
     setMessage("");
@@ -324,6 +256,7 @@ export function InteractiveCredentials({ backRef }: { backRef?: React.Ref<() => 
               name: name.trim(),
               description,
               password: secret || undefined,
+              purposes,
               require_confirmation: confirm,
             }
           : action === "policy"
@@ -332,6 +265,7 @@ export function InteractiveCredentials({ backRef }: { backRef?: React.Ref<() => 
       );
       setRows(info.credentials);
       setPolicy(info.unverified);
+      setReferences(info.references ?? []);
       select();
       if (action === "save") setQuery("");
       if (action !== "list") setMessage(action === "delete" ? "已删除" : "已保存");
@@ -385,7 +319,7 @@ export function InteractiveCredentials({ backRef }: { backRef?: React.Ref<() => 
                   {c.description && <small>{c.description}</small>}
                 </span>
                 <span className="cred-policy" data-auto={!c.require_confirmation}>
-                  {c.require_confirmation ? "每次确认" : "免确认"}
+                  {c.purposes && !c.purposes.includes("interactive") ? "仅 SSH" : c.require_confirmation ? "每次确认" : "免确认"}
                 </span>
                 <IconChevronRight />
               </button>
@@ -480,18 +414,33 @@ export function InteractiveCredentials({ backRef }: { backRef?: React.Ref<() => 
               onChange={(e) => setSecret(e.target.value)}
             />
           </ConfigRow>
-          <p className="dialog__hint">Agent 可见名称和说明，请勿在其中填写密码。</p>
+          <p className="dialog__hint">允许交互式代填后，Agent 可见名称和说明。请勿在其中填写密码。</p>
           <hr className="dialog__divider" />
-          <ConfigRow label="授权">
+          <ConfigRow label="允许用途">
+            <div>
+              {(Object.keys(labelsByPurpose) as Purpose[]).map(p => (
+                <label className="dlg-settings__check" key={p}>
+                  <input type="checkbox" checked={purposes.includes(p)} disabled={usage.some(([, used]) => used === p)}
+                    onChange={e => setPurposes(e.target.checked ? [...purposes, p] : purposes.filter(x => x !== p))} />
+                  {labelsByPurpose[p]}
+                </label>
+              ))}
+            </div>
+          </ConfigRow>
+          {!!usage.length && <ConfigRow label="设备引用"><div>
+            {usage.map(([, p, host], i) => <div key={i}>{host} · {labelsByPurpose[p]}</div>)}
+            <p className="dialog__hint">如需删除或关闭已引用的用途，请先在设备中解除引用。</p>
+          </div></ConfigRow>}
+          {purposes.includes("interactive") && <ConfigRow label="代填授权">
             <div>
               <Confirmation value={confirm} change={setConfirm} />
             </div>
-          </ConfigRow>
+          </ConfigRow>}
           {message && <p role="alert">{message}</p>}
           <div className="btn-row">
             {id && (
               <button
-                className="btn btn--danger cred-remove"
+                className="btn btn--danger cred-remove" disabled={usage.length > 0}
                 onClick={() => {
                   setSecret("");
                   setMessage("");
@@ -506,7 +455,7 @@ export function InteractiveCredentials({ backRef }: { backRef?: React.Ref<() => 
             </button>
             <button
               className="btn btn--primary"
-              disabled={(!id && !secret) || !name.trim()}
+              disabled={!purposes.length || (!id && !secret) || !name.trim()}
               onClick={() => void update("save")}
             >
               保存
@@ -530,7 +479,7 @@ function PasswordPrompt({ request: r, done }: { request: Approval; done: () => v
   useEffect(() => {
     if (r.missing)
       void manage({ action: "list" })
-        .then((info) => setRows(info.credentials))
+        .then((info) => setRows(info.credentials.filter(c => !c.purposes || c.purposes.includes("interactive"))))
         .catch(() => {});
   }, [r.missing]);
   const answer = async (decision: "deny" | "once" | "provide") => {

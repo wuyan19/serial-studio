@@ -301,6 +301,7 @@ fn codes_equal(expected: &str, given: &str) -> bool {
 
 pub struct AccessControl {
     pub(crate) interactive: crate::interactive::Broker,
+    pub(crate) notices: tokio::sync::broadcast::Sender<crate::auth::Notice>,
     pub(crate) broker: crate::auth::Broker,
     state: Mutex<Runtime>,
     changes: watch::Sender<u64>,
@@ -323,6 +324,7 @@ impl AccessControl {
     fn new(config: AccessConfig, storage: PolicyStorage) -> Self {
         Self {
             interactive: Default::default(),
+            notices: tokio::sync::broadcast::channel(128).0,
             broker: Default::default(),
             state: Mutex::new(Runtime::new(config)),
             changes: watch::channel(0).0,

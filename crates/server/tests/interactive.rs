@@ -335,6 +335,7 @@ async fn global_credentials_local_remote_ssh_matrix() {
             .await
             .unwrap();
         let mut events = state.event_bus.subscribe();
+        let mut notices = auth::subscribe_notices(state);
         let mut observed = String::new();
         for (i, name) in ["auto", "ask", "new"].into_iter().enumerate() {
             let input = json!({"port":port,"name":name,"submit":i!=2,"reason":"mock"});
@@ -389,6 +390,15 @@ async fn global_credentials_local_remote_ssh_matrix() {
                 )
                 .await
             };
+            match i {
+                1 => assert_eq!(notices.try_recv().unwrap(), auth::Notice::ConfirmPassword),
+                2 => assert_eq!(notices.try_recv().unwrap(), auth::Notice::ProvidePassword),
+                _ => {}
+            }
+            assert!(matches!(
+                notices.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
             clean(&result.to_string());
             assert_eq!(result["status"], "applied", "{port} / {name}");
             let matches = state
@@ -436,6 +446,42 @@ async fn global_credentials_local_remote_ssh_matrix() {
             );
         }
         if n == 0 {
+            let private = edit(
+                state,
+                json!({"action":"save","name":"private","password":secrets[5],"purposes":["login"],"require_confirmation":false}),
+            );
+            let private_id = private["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == "private")
+                .unwrap()["id"]
+                .clone();
+            let hidden = call(
+                state,
+                "A",
+                "credential_request",
+                json!({"port":port,"name":"private"}),
+            )
+            .await;
+            assert_eq!(hidden["waiting_for"], "password_input");
+            let version = auth::pending(state)[0]["id"].as_str().unwrap().to_string();
+            assert!(interactive::answer(
+                state,
+                &version,
+                "provide",
+                serde_json::from_value(json!({"selected_id":private_id})).unwrap()
+            )
+            .is_err());
+            assert_eq!(fake.writes.lock().unwrap().len(), 3);
+            call(
+                state,
+                "A",
+                "credential_cancel",
+                json!({"request_id":hidden["request_id"]}),
+            )
+            .await;
+            edit(state, json!({"action":"delete","id":private_id}));
             let prompt = call(
                 state,
                 "A",

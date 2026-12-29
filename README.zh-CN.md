@@ -136,7 +136,8 @@ systemd 可使用 `ExecStart=/opt/serial-studio/serial-studio.AppImage --no-gui 
 | `ports.json` | 端口元数据（别名等） |
 | `macros.json` | 宏 |
 | `scripts.json` | 脚本库 |
-| `remotes.json` | 远程设备注册 |
+| `remotes.json` | 远程服务连接 |
+| `device-links.json` | 桌面设备名称与 SSH、远程服务的关联 |
 | `groups.json` | 端口分组 |
 | `ssh_hosts.json` / `ssh_known_hosts.json` | SSH 主机与指纹 |
 
@@ -144,7 +145,9 @@ systemd 可使用 `ExecStart=/opt/serial-studio/serial-studio.AppImage --no-gui 
 
 `POST /mcp` 使用 JSON-RPC。通过 `tools/list` 查看端口开关、读写、搜索、脚本和凭据代用工具。端口可以使用名称或别名。
 
-Windows 桌面端在 SSH 设备编辑页管理登录密码和 sudo 密码。Agent 使用 `port_open` 登录已登记的端点，通过 `auth_actions`、`auth_run`、`auth_status` 请求审批和查询提权结果。请勿在聊天、脚本或工具参数中传入密码。「设置」→「密码管理」支持全局密码及每条密码独立确认。本机串口、WSS 远程公开串口和 SSH 共用 `credential_list`、`credential_request`、`credential_status`、`credential_cancel`。未验证 MCP 客户端默认不可查看列表且每次使用都要确认。可分别开启列表查询及直接使用免确认密码。未保存的密码可在桌面临时输入或保存。仅向可信程序和节点代填。详见[凭据代用说明](docs/agent-credentials.md)。
+桌面端点击齿轮上方的地球图标打开「设备与连接」。每台主机支持多个 SSH 登录和一个远程服务。通过「使用已有配置」选择同机连接，跨主机入口请使用分组。相同地址不会自动合并。解除关联不会断开连接或更改端口键。详见[设备与连接](docs/window-layout.md#设备与连接)。
+
+SSH 设备支持引用本机 `~/.ssh/config` 或导入为手动配置。Windows 桌面端在 SSH 设备编辑页选择登录、私钥解密和 sudo 密码，统一由「设置 → 密码管理」按用途管理。仅开启交互式代填的密码可由 MCP 申请使用。Agent 使用 `port_open` 登录已登记的端点，通过 `auth_actions`、`auth_run`、`auth_status` 请求审批和查询提权结果。请勿在聊天、脚本或工具参数中传入密码。「设置」→「密码管理」支持全局密码及每条密码独立确认。本机串口、WSS 远程公开串口和 SSH 共用 `credential_list`、`credential_request`、`credential_status`、`credential_cancel`。未验证 MCP 客户端默认不可查看列表且每次使用都要确认。可分别开启列表查询及直接使用免确认密码。未保存的密码可在桌面临时输入或保存。仅向可信程序和节点代填。详见[凭据代用说明](docs/agent-credentials.md)。
 
 两个 prompt：`serial_usage_guide`（工具面工作流）与 `serial_script_guide`（脚本 API 与约束）。
 

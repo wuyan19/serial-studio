@@ -25,6 +25,7 @@ fn registry() -> Result<Registry, String> {
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     action: String,
+    purposes: Option<Vec<ss_credentials::Purpose>>,
     unverified: Option<UnverifiedPolicy>,
     id: Option<String>,
     name: Option<String>,
@@ -33,6 +34,25 @@ pub struct Edit {
     require_confirmation: Option<bool>,
 }
 pub fn manage(state: &AppState, edit: Edit) -> Result<Value, String> {
+    let changed = edit
+        .id
+        .clone()
+        .filter(|_| matches!(edit.action.as_str(), "save" | "delete"));
+    let result = crate::ssh::managed::with_registry_lock(|| manage_locked(state, edit));
+    if let (Ok(_), Some(id)) = (&result, changed) {
+        crate::auth::revoke_credential(state, &id);
+    }
+    result
+}
+fn manage_locked(state: &AppState, edit: Edit) -> Result<Value, String> {
+    let refs = crate::ssh::managed::references(&state.ssh);
+    if refs.iter().any(|(id, purpose, _)| {
+        Some(id) == edit.id.as_ref()
+            && (edit.action == "delete"
+                || edit.purposes.as_ref().is_some_and(|p| !p.contains(purpose)))
+    }) {
+        return Err("请先解除 SSH 设备引用".into());
+    }
     let password = edit.password.map(SensitiveInput::new).transpose()?;
     let mut list = state.access.interactive.0.lock().unwrap();
     let registry = registry()?;
@@ -40,12 +60,13 @@ pub fn manage(state: &AppState, edit: Edit) -> Result<Value, String> {
         "list" => {}
         "policy" => registry.set_policy(edit.unverified.ok_or("缺少访问策略")?)?,
         "save" => {
-            registry.save(
+            registry.save_for(
                 edit.id.as_deref(),
                 edit.name.ok_or("缺少名称")?,
                 edit.description.unwrap_or_default(),
                 edit.require_confirmation.unwrap_or(true),
                 password.as_ref(),
+                edit.purposes,
             )?;
         }
         "delete" => registry.delete(edit.id.as_deref().ok_or("缺少 ID")?)?,
@@ -63,7 +84,7 @@ pub fn manage(state: &AppState, edit: Edit) -> Result<Value, String> {
         }
     }
     let (credentials, unverified) = registry.snapshot()?;
-    Ok(json!({"credentials":credentials,"unverified":unverified}))
+    Ok(json!({"credentials":credentials,"unverified":unverified,"references":refs}))
 }
 
 struct Request {
@@ -373,7 +394,7 @@ pub(crate) async fn call(
         if unverified && !policy.allow_list {
             return denied;
         }
-        let rows:Vec<_>=rows.into_iter().filter(|c|c.name.to_lowercase().contains(&query)||c.description.to_lowercase().contains(&query))
+        let rows:Vec<_>=rows.into_iter().filter(|c|c.purposes.contains(&ss_credentials::Purpose::Interactive)).filter(|c|c.name.to_lowercase().contains(&query)||c.description.to_lowercase().contains(&query))
             .map(|c|json!({"name":c.name,"description":c.description,"require_confirmation":c.require_confirmation})).collect();
         return json!({"credentials":rows});
     }
@@ -411,9 +432,10 @@ pub(crate) async fn call(
         let Ok((rows, policy)) = store.snapshot() else {
             return json!({"status":"unavailable"});
         };
-        let row = rows
-            .into_iter()
-            .find(|c| Some(&c.name) == input.name.as_ref());
+        let row = rows.into_iter().find(|c| {
+            c.purposes.contains(&ss_credentials::Purpose::Interactive)
+                && Some(&c.name) == input.name.as_ref()
+        });
         let mut r = Request {
             id: id.clone(),
             session: session.into(),
@@ -447,6 +469,13 @@ pub(crate) async fn call(
             if r.apply(version, secret).is_err() {
                 return r.response();
             }
+        } else {
+            let notice = if r.row.is_some() {
+                crate::auth::Notice::ConfirmPassword
+            } else {
+                crate::auth::Notice::ProvidePassword
+            };
+            let _ = state.access.notices.send(notice);
         }
         list.push(r);
     }

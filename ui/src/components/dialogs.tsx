@@ -5,8 +5,8 @@ import type { Macro, PortInfo, RemoteDevice, Script, ScriptParam, SerialConfig, 
 import { BAUD_RATES, copyText, displayPortName, isTauri, prefillRunValues } from "../lib";
 import { IconAlert, IconCode, IconCopy, IconExport, IconGlobe, IconPlug, IconSsh } from "../icons";
 import { ConfigRow, overlayClose, useDialogA11y, useDialogKeys, useEscClose } from "./primitives";
-import { SudoCredential } from "./credentials";
-import { getMode } from "../lib";
+import { CredentialPicker } from "./credentials";
+import { getMode, tauriInvoke } from "../lib";
 import { marked } from "marked";
 import { DEFAULT_ACCESS_PORT, HTTP_ACCESS_WARNING, validAccessPort, type DesktopAccessMode } from "../access";
 
@@ -406,7 +406,9 @@ export function ScriptSkillDialog({
   );
 }
 
-export function RemoteDialog({ input, onChange, onConfirm, onCancel, existing, allowSecure = false }: {
+export function RemoteDialog({ input, onChange, onConfirm, onCancel, existing, allowSecure = false, embedded = false, editing = false }: {
+  embedded?: boolean;
+  editing?: boolean;
   input: { host: string; port: number; nickname: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean };
   onChange: (v: { host: string; port: number; nickname: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean }) => void;
   onConfirm: () => void;
@@ -423,15 +425,9 @@ export function RemoteDialog({ input, onChange, onConfirm, onCancel, existing, a
   useDialogKeys({ onClose: onCancel, onEnter: () => { if (!invalid) onConfirm(); } });
   const dialogRef = useRef<HTMLDivElement>(null);
   useDialogA11y(dialogRef);
-  return (
-    <div className="dialog-overlay">
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="添加远程设备" className="dialog dialog--narrow" onClick={(e) => e.stopPropagation()}>
-        <h3 className="dialog__title">
-          <IconGlobe /> 添加远程设备
-        </h3>
-        <div className="dialog__sub">连接远程 Serial Studio 服务</div>
+  const fields = <>
         <ConfigRow label="地址">
-          <input autoFocus value={input.host} onChange={(e) => onChange({ ...input, host: e.target.value })} placeholder="IP 或域名，如 server.local" className="field" autoCapitalize="off" autoComplete="off" spellCheck={false} />
+          <input aria-label="地址" autoFocus value={input.host} onChange={(e) => onChange({ ...input, host: e.target.value })} placeholder="IP 或域名，如 server.local" className="field" autoCapitalize="off" autoComplete="off" spellCheck={false} />
         </ConfigRow>
         <ConfigRow label="端口">
           <input type="number" min={1} max={65535} value={input.port || ""} onChange={(e) => onChange({ ...input, port: Number(e.target.value) })} className="field" autoCapitalize="off" autoComplete="off" spellCheck={false} />
@@ -461,15 +457,28 @@ export function RemoteDialog({ input, onChange, onConfirm, onCancel, existing, a
             已存在同地址设备 {host}:{input.port}，无需重复添加。
           </p>
         )}
-        <p className="dialog__hint">将作为远程设备卡加入串口列表，展开即按需连接。</p>
+        <p className="dialog__hint">{embedded ? "保存后自动连接 Serial Studio 服务。" : "将作为远程设备卡加入串口列表，展开即按需连接。"}</p>
         <div className="btn-row">
           <button className="btn btn--ghost" onClick={onCancel}>
             取消
           </button>
           <button className="btn btn--primary" onClick={onConfirm} disabled={invalid} title={host === "" ? "请填写设备地址" : undefined}>
-            添加
+            {editing ? "保存" : "添加"}
           </button>
         </div>
+  </>;
+  if (embedded) return <div className="service-form">
+    <h3 className="dialog__title"><IconGlobe />{editing ? "编辑" : "添加"}远程服务</h3>
+    {fields}
+  </div>;
+  return (
+    <div className="dialog-overlay">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="添加远程设备" className="dialog dialog--narrow" onClick={(e) => e.stopPropagation()}>
+        <h3 className="dialog__title">
+          <IconGlobe /> 添加远程设备
+        </h3>
+        <div className="dialog__sub">连接远程 Serial Studio 服务</div>
+        {fields}
       </div>
     </div>
   );
@@ -641,7 +650,7 @@ export function PortDetailDialog({ info, onClose }: {
 
 /** 认证方式短标签（管理表/详情共用）。 */
 export function sshAuthLabel(auth: SshAuth): string {
-  return auth.type === "key" ? "密钥" : auth.type === "agent" ? "Agent" : "密码";
+  return ({ key: "密钥", encrypted: "密钥", auto: "自动", config: "SSH Config", agent: "Agent", shared: "密码", password: "密码" })[auth.type];
 }
 
 /** SSH 管理弹窗：设备 CRUD + 测试连接（列表视图）⇄ 表单视图（添加/编辑）单弹窗切换。
@@ -815,7 +824,9 @@ export function SshEditDialog({
 
 /** SSH 设备表单：添加/编辑共用。编辑态密码留空 = 沿用已存密码（不回显）；
  *  地址重复内联拦截（Enter 是 window 级监听，主操作必须自带校验防键盘路径绕过）。 */
-function SshHostForm({
+export function SshHostForm({
+  defaultHost,
+  embedded = false,
   initial,
   duplicate = false,
   existing,
@@ -823,6 +834,8 @@ function SshHostForm({
   backLabel,
   onSave,
 }: {
+  embedded?: boolean;
+  defaultHost?: string;
   initial: SshHost | null;
   duplicate?: boolean;
   /** 既有设备（重复校验 user@host:port；编辑时排除自身）。 */
@@ -834,45 +847,84 @@ function SshHostForm({
 }) {
   const isEdit = initial !== null && !duplicate;
   const title = duplicate ? "复制 SSH 设备" : isEdit ? "编辑 SSH 设备" : "添加 SSH 设备";
-  const [host, setHost] = useState(initial?.host ?? "");
+  const [host, setHost] = useState(initial?.host ?? defaultHost ?? "");
   const [port, setPort] = useState(initial?.port ?? 22);
   const [username, setUsername] = useState(initial?.username ?? "root");
   const originalNickname = initial?.nickname ?? "";
   const [nickname, setNickname] = useState(
     duplicate && originalNickname.trim() ? `${originalNickname.trim()} 副本` : originalNickname,
   );
-  const [authType, setAuthType] = useState<SshAuth["type"]>(initial?.auth.type ?? "key");
+  const local = getMode() === "local";
+  const original = initial?.auth;
+  const [authType, setAuthType] = useState<"auto" | "key" | "agent" | "password">(
+    original?.type === "encrypted" ? "key" : original?.type === "shared" ? "password" :
+      original?.type === "config" ? "auto" : original?.type ?? (local ? "auto" : "key"));
   const [keyPath, setKeyPath] = useState(
-    initial?.auth.type === "key" ? initial.auth.keyPath : "~/.ssh/id_ed25519",
-  );
-  const [password, setPassword] = useState("");
+    original?.type === "key" || original?.type === "encrypted" ? original.keyPath : "~/.ssh/id_ed25519");
+  const [login, setLogin] = useState(isEdit && original?.type === "shared" ? original.credentialId : "");
+  const [passphrase, setPassphrase] = useState(isEdit && original?.type === "encrypted" ? original.credentialId : "");
+  const [sudo, setSudo] = useState(isEdit ? initial.sudo?.id ?? "" : "");
   const [allowLegacyMac, setAllowLegacyMac] = useState(initial?.allowLegacyMac ?? false);
-  const savedPassword = isEdit && initial.auth.type === "password" && host.trim() === initial.host && port === initial.port && username.trim() === initial.username;
-  const savedPasswordHint = "留空保留原绑定";
+  const [editingCredential, setEditingCredential] = useState(false);
+  const [config, setConfig] = useState(original?.type === "config");
+  const [alias, setAlias] = useState(original?.type === "config" ? original.alias : "");
+  const [aliases, setAliases] = useState<string[]>([]);
+  const [reload, setReload] = useState(0);
+  type Profile = {host: string; port: number; username: string; keys: string[]; identitiesOnly: boolean};
+  const [imported, setImported] = useState<{keys?: string[]; identitiesOnly?: boolean} | undefined>(
+    original?.type === "auto" && (original.keys?.length || original.identitiesOnly) ? original : undefined);
+  const [profile, setProfile] = useState<Profile>();
+  const [problem, setProblem] = useState("");
+  useEffect(() => {
+    if (!config || !local) return;
+    let active = true;
+    setProblem("");
+    setProfile(undefined);
+    void (async () => {
+      try {
+        const list = await tauriInvoke<string[]>("ssh_profiles");
+        if (!active) return;
+        setAliases(list);
+        if (!list.length) throw "未找到可选择的 Host";
+        if (!alias) return;
+        const p = await tauriInvoke<Profile>("ssh_profiles", { alias });
+        if (!active) return;
+        setProfile(p);
+      } catch (e) {
+        if (active) setProblem(typeof e === "string" ? e : "无法读取本机 SSH Config");
+      }
+    })();
+    return () => { active = false; };
+  }, [alias, config, local, reload]);
+  const target = config && profile ? profile : { host: host.trim(), username: username.trim(), port };
+  const sameTarget = isEdit && target.host === initial.host && target.port === initial.port && target.username === initial.username;
+  const savedPassword = sameTarget && original?.type === "password";
   const others = isEdit ? existing.filter((h) => h.id !== initial.id) : existing;
-  const dup = host.trim() !== "" && others.some((h) => h.host === host.trim() && h.port === port && h.username === username.trim());
-  const missingPassword = authType === "password" && (getMode() !== "local" || (password === "" && !savedPassword));
-  const invalid =
-    host.trim() === "" ||
-    username.trim() === "" ||
-    (authType === "key" && keyPath.trim() === "") ||
-    missingPassword ||
-    dup;
+  const dup = !!target.host && others.some(h => h.host === target.host && h.port === target.port && h.username === target.username);
+  const invalid = !target.host || !target.username || target.port < 1 || target.port > 65535 || !Number.isInteger(target.port) ||
+    (config ? !profile || !!problem || !alias :
+      (authType === "key" && !keyPath.trim()) ||
+      (authType === "password" && (!local || (!savedPassword && !login)))) ||
+    editingCredential || dup;
   const save = () => {
     if (invalid) return;
-    const auth: SshAuth =
-      authType === "key"
-        ? { type: "key", keyPath: keyPath.trim() }
-        : authType === "agent"
-          ? { type: "agent" }
-          : { type: "password", password };
+    const auth: SshAuth = config ? { type: "config", alias }
+      : authType === "key" ? (passphrase
+        ? { type: "encrypted", keyPath: keyPath.trim(), credentialId: passphrase,
+          fingerprint: sameTarget && original?.type === "encrypted" && original.credentialId === passphrase && original.keyPath === keyPath.trim() ? original.fingerprint : "" }
+        : { type: "key", keyPath: keyPath.trim() })
+      : authType === "password" ? (login
+        ? { type: "shared", credentialId: login, fingerprint: sameTarget && original?.type === "shared" && original.credentialId === login ? original.fingerprint : "" }
+        : { type: "password", password: "" })
+      : authType === "auto" ? { type: "auto", keys: imported?.keys, identitiesOnly: imported?.identitiesOnly } : { type: "agent" };
     onSave({
       id: isEdit ? initial.id : "",
-      host: host.trim(),
-      port,
-      username: username.trim(),
+      host: target.host,
+      port: target.port,
+      username: target.username,
       nickname: nickname.trim() || undefined,
       auth,
+      sudo: sudo ? { id: sudo, fingerprint: sameTarget && initial.sudo?.id === sudo ? initial.sudo.fingerprint : "" } : undefined,
       allowLegacyMac: allowLegacyMac || undefined,
       endpoints: initial?.endpoints ?? [{ name: "shell", type: "shell" }],
     });
@@ -881,6 +933,162 @@ function SshHostForm({
   const dialogRef = useRef<HTMLDivElement>(null);
   const hostInputRef = useRef<HTMLInputElement>(null);
   useDialogA11y(dialogRef, hostInputRef);
+  useEffect(() => { if (embedded) hostInputRef.current?.focus(); }, [embedded]);
+  const fields = <>
+        <h3 className="dialog__title">
+          <IconSsh /> {embedded ? title.replace("设备", "连接") : title}
+        </h3>
+        <div>
+          {local && <ConfigRow label="配置来源">
+            <div className="seg" data-own-enter="">
+              <button type="button" className="seg__btn" data-on={!config} onClick={() => setConfig(false)}>手动配置</button>
+              <button type="button" className="seg__btn" data-on={config} onClick={() => {setProfile(undefined); setConfig(true); setReload(n => n+1);}}>本机 SSH Config</button>
+            </div>
+          </ConfigRow>}
+          {config && <>
+            <ConfigRow label="Host">
+              <div className="cred-inline" data-own-enter="">
+                <select aria-label="Host" className="field-select" value={alias} onChange={e => { setProfile(undefined); setAlias(e.target.value); }}>
+                  <option value="">选择 ~/.ssh/config 中的 Host</option>
+                  {aliases.map(a => <option key={a} value={a}>{a}</option>)}
+                </select>
+                <button className="btn btn--ghost" type="button" onClick={() => { setProfile(undefined);setReload(n => n+1); }}>重新加载</button>
+              </div>
+            </ConfigRow>
+            {problem && <p role="alert" className="cred-warning">{problem}</p>}
+            {profile && <>
+              <ConfigRow label="连接目标"><bdi className="cred-pin">{target.username}@{target.host}:{target.port}</bdi></ConfigRow>
+              <ConfigRow label="认证"><bdi className="cred-pin">{profile.keys.join("、") || "默认密钥"}{!profile.identitiesOnly && " → SSH Agent"}</bdi></ConfigRow>
+              <div className="cred-inline">
+                <button type="button" data-own-enter="" className="btn btn--ghost" onClick={() => {
+                  setConfig(false); setPassphrase("");setLogin("");
+                  setHost(profile.host); setPort(profile.port); setUsername(profile.username);
+                  setImported({ keys: profile.keys, identitiesOnly: profile.identitiesOnly });
+                  setAuthType("auto");
+                }}>导入为手动配置</button>
+              </div>
+              <p className="dialog__hint">保存后引用此 Host，每次新建连接时重新读取配置。</p>
+              {isEdit && !sameTarget && <p className="cred-warning">连接目标已变化，请核对主机、端口和用户名。</p>}
+            </>}
+          </>}
+          {!config && <>
+          <ConfigRow label="主机">
+            <input
+              ref={hostInputRef}
+              aria-label="主机"
+              onFocus={duplicate ? (event) => event.currentTarget.select() : undefined}
+              value={host}
+              onChange={(e) => setHost(e.target.value)}
+              placeholder="IP 或域名，如 server.local"
+              className="field"
+              autoCapitalize="off"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </ConfigRow>
+          <ConfigRow label="端口">
+            <input
+              type="number"
+              value={port}
+              onChange={(e) => setPort(Number(e.target.value) || 22)}
+              className="field"
+              autoCapitalize="off"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </ConfigRow>
+          <ConfigRow label="用户名">
+            <input
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="root"
+              className="field"
+              autoCapitalize="off"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </ConfigRow>
+          </>}
+          <ConfigRow label="昵称">
+            <input
+              aria-label="昵称"
+              value={nickname}
+              onChange={(e) => setNickname(e.target.value)}
+              placeholder="可选，如「车间网关」"
+              className="field"
+              autoCapitalize="off"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </ConfigRow>
+          {!config && <>
+          <ConfigRow label="认证">
+            <div className="seg" data-own-enter="" role="radiogroup" aria-label="认证方式">
+              {local && <button type="button" className="seg__btn" data-on={authType === "auto"} onClick={() => setAuthType("auto")}>自动</button>}
+              <button type="button" className="seg__btn" data-on={authType === "key"} onClick={() => setAuthType("key")}>
+                密钥
+              </button>
+              <button type="button" className="seg__btn" data-on={authType === "agent"} onClick={() => setAuthType("agent")}>
+                Agent
+              </button>
+              <button type="button" className="seg__btn" data-on={authType === "password"} onClick={() => setAuthType("password")}>
+                密码
+              </button>
+            </div>
+          </ConfigRow>
+          {authType === "key" && (
+            <ConfigRow label="密钥路径">
+              <input
+                value={keyPath}
+                onChange={(e) => setKeyPath(e.target.value)}
+                placeholder="~/.ssh/id_ed25519"
+                className="field"
+                autoCapitalize="off"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </ConfigRow>
+          )}
+          {local && authType === "auto" && (imported ? <div className="cred-inline">
+            <span className="cred-pin">{imported.keys?.join("、") || "默认密钥"}{!imported.identitiesOnly && " → SSH Agent"}</span>
+            <button className="btn btn--ghost" type="button" data-own-enter="" onClick={() => setImported(undefined)}>恢复默认</button>
+          </div> : <p className="dialog__hint">依次尝试本机默认私钥和 SSH Agent。</p>)}
+          {local && authType === "key" && <ConfigRow label="私钥解密">
+            <CredentialPicker purpose="key_passphrase" value={passphrase} onChange={setPassphrase} onEditing={setEditingCredential} />
+          </ConfigRow>}
+          {authType === "password" && <ConfigRow label="登录密码">
+            {local ? <CredentialPicker purpose="login" value={login} onChange={setLogin} onEditing={setEditingCredential} /> :
+              <input type="password" disabled className="field" placeholder="请在本机主窗口配置" />}
+          </ConfigRow>}
+          {authType === "password" && savedPassword && !login && <p className="cred-warning">保留旧版密码。选择新密码后替换。</p>}
+          </>}
+          {local && <>
+            <hr className="dialog__divider" />
+            <ConfigRow label="sudo 密码">
+              <CredentialPicker purpose="sudo" value={sudo} onChange={setSudo} onEditing={setEditingCredential} />
+            </ConfigRow>
+            <p className="dialog__hint">在「设置 → 密码管理」中更改密码和允许用途。已授权客户端可共享登录会话。</p>
+          </>}
+          <label className="dlg-settings__check">
+            <input type="checkbox" checked={allowLegacyMac} onChange={(event) => setAllowLegacyMac(event.target.checked)} />
+            允许旧版 MAC（hmac-sha1）
+          </label>
+          {dup && (
+            <p className="dialog__hint" style={{ color: "var(--danger)" }}>
+              {duplicate ? "请修改主机、端口或用户名后保存。" : `已存在相同设备 ${target.username}@${target.host}:${target.port}，无需重复添加。`}
+            </p>
+          )}
+          <div className="btn-row">
+            <button className="btn btn--ghost" onClick={onBack}>
+              {backLabel}
+            </button>
+            <button className="btn btn--primary" onClick={save} disabled={invalid} title={!target.host ? "请填写主机地址" : undefined}>
+              保存
+            </button>
+          </div>
+        </div>
+  </>;
+  if (embedded) return <div className="dialog--ssh">{fields}</div>;
   return (
     <div className="dialog-overlay">
       <div
@@ -888,122 +1096,10 @@ function SshHostForm({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="dialog dialog--narrow"
+        className="dialog dialog--narrow dialog--ssh"
         onClick={(e) => e.stopPropagation()}
       >
-        <h3 className="dialog__title">
-          <IconSsh /> {title}
-        </h3>
-        <div className="dialog__sub">远程主机的 SSH 终端</div>
-        <ConfigRow label="主机">
-          <input
-            ref={hostInputRef}
-            aria-label="主机"
-            onFocus={duplicate ? (event) => event.currentTarget.select() : undefined}
-            value={host}
-            onChange={(e) => setHost(e.target.value)}
-            placeholder="IP 或域名，如 server.local"
-            className="field"
-            autoCapitalize="off"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </ConfigRow>
-        <ConfigRow label="端口">
-          <input
-            type="number"
-            value={port}
-            onChange={(e) => setPort(Number(e.target.value) || 22)}
-            className="field"
-            autoCapitalize="off"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </ConfigRow>
-        <ConfigRow label="用户名">
-          <input
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            placeholder="root"
-            className="field"
-            autoCapitalize="off"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </ConfigRow>
-        <ConfigRow label="昵称">
-          <input
-            aria-label="昵称"
-            value={nickname}
-            onChange={(e) => setNickname(e.target.value)}
-            placeholder="可选，如「车间网关」"
-            className="field"
-            autoCapitalize="off"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </ConfigRow>
-        <ConfigRow label="认证">
-          <div className="seg" role="radiogroup" aria-label="认证方式">
-            <button type="button" className="seg__btn" data-on={authType === "key"} onClick={() => setAuthType("key")}>
-              密钥
-            </button>
-            <button type="button" className="seg__btn" data-on={authType === "agent"} onClick={() => setAuthType("agent")}>
-              Agent
-            </button>
-            <button type="button" className="seg__btn" data-on={authType === "password"} onClick={() => setAuthType("password")}>
-              密码
-            </button>
-          </div>
-        </ConfigRow>
-        {authType === "key" && (
-          <ConfigRow label="密钥路径">
-            <input
-              value={keyPath}
-              onChange={(e) => setKeyPath(e.target.value)}
-              placeholder="~/.ssh/id_ed25519"
-              className="field"
-              autoCapitalize="off"
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </ConfigRow>
-        )}
-        {authType === "password" && (
-          <>
-            <ConfigRow label="密码">
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                disabled={getMode() !== "local"}
-                placeholder={savedPassword ? savedPasswordHint : "输入密码"}
-                className="field"
-                autoComplete="new-password"
-              />
-            </ConfigRow>
-            <p className="dialog__hint">仅本机 Windows 凭据库。保存前需核验主机指纹。已授权访问此端点的客户端可共享登录会话。</p>
-          </>
-        )}
-        {isEdit && getMode() === "local" && host.trim() === initial.host && port === initial.port && username.trim() === initial.username &&
-          <SudoCredential key={initial.id} hostId={initial.id} />}
-        <label className="dlg-settings__check">
-          <input type="checkbox" checked={allowLegacyMac} onChange={(event) => setAllowLegacyMac(event.target.checked)} />
-          允许旧版 MAC（hmac-sha1）
-        </label>
-        {dup && (
-          <p className="dialog__hint" style={{ color: "var(--danger)" }}>
-            {duplicate ? "请修改主机、端口或用户名后保存。" : `已存在相同设备 ${username.trim()}@${host.trim()}:${port}，无需重复添加。`}
-          </p>
-        )}
-        <div className="btn-row">
-          <button className="btn btn--ghost" onClick={onBack}>
-            {backLabel}
-          </button>
-          <button className="btn btn--primary" onClick={save} disabled={invalid} title={host.trim() === "" ? "请填写主机地址" : undefined}>
-            保存
-          </button>
-        </div>
+        {fields}
       </div>
     </div>
   );
@@ -1067,12 +1163,12 @@ export function SshAuthDialog({
             <p className="dialog__hint">
               {host.auth.type === "key"
                 ? `密钥认证被服务器拒绝(${(host.auth as { keyPath: string }).keyPath})。`
-                : host.auth.type === "password" ? "请在本机主窗口更新登录密码。" : "SSH Agent 中没有该服务器接受的密钥。"}
+                : host.auth.type === "password" || host.auth.type === "shared" ? "请在本机主窗口更新登录密码。" : "请检查 SSH 配置、私钥或 Agent 身份。"}
               可改用密码认证,或更新密钥后重试。
             </p>
             <div className="btn-row">
               <button className="btn btn--ghost" onClick={onCancel}>取消</button>
-              <button className="btn btn--primary" onClick={onEdit}>编辑设备</button>
+              <button className="btn btn--primary" onClick={onEdit}>{getMode() === "local" ? "编辑 SSH 连接" : "编辑设备"}</button>
             </div>
           </>
         )}

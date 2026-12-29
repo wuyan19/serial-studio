@@ -3,6 +3,11 @@ use super::{store, SshHostRecord};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+pub fn registry() -> Result<ss_credentials::Registry, String> {
+    crate::config::config_dir()
+        .map(ss_credentials::Registry::new)
+        .ok_or_else(|| "配置目录不可用".into())
+}
 const UNAVAILABLE: &str = "凭据不存在、绑定已变更或系统凭据库不可用";
 pub(crate) fn target(r: &SshHostRecord, fp: &str, purpose: &str) -> String {
     let binding = serde_json::to_vec(&(&r.id, &r.host, r.port, &r.username, fp, purpose)).unwrap();
@@ -36,7 +41,7 @@ pub(crate) fn remove(r: &SshHostRecord, fp: &str, purpose: &str) -> Result<(), S
     backend::remove(&target(r, fp, purpose))
 }
 pub fn sudo_configured(r: &SshHostRecord) -> bool {
-    fingerprint(r).is_ok_and(|fp| read(r, &fp, "sudo").is_ok())
+    r.sudo.is_some() || fingerprint(r).is_ok_and(|fp| read(r, &fp, "sudo").is_ok())
 }
 pub fn set_sudo(r: &SshHostRecord, expected: &str, password: Option<String>) -> Result<(), String> {
     let secret = password.map(Zeroizing::new);
@@ -75,33 +80,3 @@ pub fn temporary_sudo(r: &SshHostRecord, fp: &str, value: &str) -> Result<impl D
 }
 
 use ss_credentials::vault as backend;
-
-/// Explicit desktop opt-in. Never expand the scope of an existing device credential in place.
-pub fn copy_to_global(
-    r: &SshHostRecord,
-    expected: &str,
-    source: &str,
-    name: String,
-) -> Result<(), String> {
-    let fp = fingerprint(r)?;
-    if fp != expected {
-        return Err("主机指纹已变化".into());
-    }
-    let purpose = match (source, &r.auth) {
-        ("sudo", _) => "sudo",
-        (
-            "login",
-            super::SshAuthRecord::Credential {
-                fingerprint,
-                credential_id,
-            },
-        ) if fingerprint == &fp => credential_id.as_str(),
-        _ => return Err("没有可复制的凭据".into()),
-    };
-    let mut value = read(r, &fp, purpose)?;
-    let secret = ss_credentials::SensitiveInput::new(std::mem::take(&mut value))?;
-    let registry =
-        ss_credentials::Registry::new(crate::config::config_dir().ok_or("配置目录不可用")?);
-    registry.save(None, name, String::new(), true, Some(&secret))?;
-    Ok(())
-}

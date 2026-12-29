@@ -1147,7 +1147,7 @@ async fn handle_client_msg(
                     match &mut host.auth {
                         crate::ssh::SshAuthRecord::Password { password } => password.clear(),
                         crate::ssh::SshAuthRecord::Key { key_path } => key_path.clear(),
-                        crate::ssh::SshAuthRecord::Agent | crate::ssh::SshAuthRecord::Credential{..} => {}
+                        _ => {}
                     }
                 }
                 Some(host)
@@ -1259,7 +1259,7 @@ async fn handle_client_msg(
         ClientMsg::SshTrustHost { host_id } => {
             if protected || host_blocked(state, grant, &host_id)
                 || state.ssh.registry_snapshot().iter().any(|r| r.id==host_id &&
-                    (matches!(r.auth,crate::ssh::SshAuthRecord::Credential{..}|crate::ssh::SshAuthRecord::Password{..}) ||
+                    (crate::ssh::managed::local_only(r) ||
                     crate::ssh::vault::sudo_configured(r))) {
                 reject_local_only(out_tx).await;
                 return;

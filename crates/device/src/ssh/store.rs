@@ -24,6 +24,27 @@ pub enum SshAuthRecord {
         key_path: String,
     },
     Agent,
+    Auto {
+        #[serde(default)]
+        keys: Vec<String>,
+        #[serde(default)]
+        identities_only: bool,
+    },
+    Config {
+        alias: String,
+    },
+    // Desktop enrollment leaves the pin empty until a verified save.
+    Shared {
+        credential_id: String,
+        #[serde(default)]
+        fingerprint: String,
+    },
+    Encrypted {
+        key_path: String,
+        credential_id: String,
+        #[serde(default)]
+        fingerprint: String,
+    },
     Password {
         password: String,
     },
@@ -49,6 +70,12 @@ pub struct SshEndpointRecord {
     pub alias: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SudoRef {
+    pub id: String,
+    pub fingerprint: String,
+}
+
 /// 一台 SSH 设备（注册表条目）。id 即复合键首段（devId）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SshHostRecord {
@@ -59,6 +86,8 @@ pub struct SshHostRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
     pub auth: SshAuthRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudo: Option<SudoRef>,
     #[serde(
         default,
         rename = "allowLegacyMac",
@@ -212,6 +241,7 @@ mod tests {
 
     fn rec(id: &str, host: &str, auth: SshAuthRecord) -> SshHostRecord {
         SshHostRecord {
+            sudo: None,
             allow_legacy_mac: false,
             id: id.into(),
             host: host.into(),

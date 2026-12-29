@@ -14,6 +14,7 @@
 //! - 本文件      管理器门面:注册表同步、会话池、open_blocking(CompositeOpener 入口)、
 //!   实例键分配(纯函数)
 
+pub mod profile;
 pub mod files;
 pub mod port_io;
 pub mod session;
@@ -452,7 +453,7 @@ impl SshManager {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pin = match &record.auth {
-            SshAuthRecord::Credential { fingerprint, .. } => Some(fingerprint.clone()),
+            SshAuthRecord::Shared { fingerprint, .. } | SshAuthRecord::Encrypted { fingerprint, .. } | SshAuthRecord::Credential { fingerprint, .. } => Some(fingerprint.clone()),
             _ => store::known_fingerprint(&record.host,record.port),
         };
         let session = Arc::new(SshSession {
@@ -572,6 +573,7 @@ mod tests {
     fn open_unknown_endpoint_rejected() {
         let m = SshManager::empty();
         m.update_registry(vec![SshHostRecord {
+            sudo: None,
             allow_legacy_mac: false,
             id: "h1".into(),
             host: "192.0.2.1".into(),

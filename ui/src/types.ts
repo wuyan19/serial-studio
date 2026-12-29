@@ -170,8 +170,12 @@ export interface RemoteDevice {
   tlsOnly?: boolean;
 }
 
-/** SSH 设备认证方式。密码以明文随注册表保存；UI 永不回显已存密码（编辑留空 = 不变）。 */
+/** SSH 设备认证方式。本机凭据通过 ID 引用，旧版密码字段只兼容旧请求。 */
 export type SshAuth =
+  | { type: "auto"; keys?: string[]; identitiesOnly?: boolean }
+  | { type: "config"; alias: string }
+  | { type: "shared"; credentialId: string; fingerprint?: string }
+  | { type: "encrypted"; keyPath: string; credentialId: string; fingerprint?: string }
   | { type: "key"; keyPath: string }
   | { type: "agent" }
   | { type: "password"; password: string };
@@ -195,6 +199,7 @@ export interface SshHost {
   /** 可选昵称；空则 UI 回退 user@host。 */
   nickname?: string;
   auth: SshAuth;
+  sudo?: { id: string; fingerprint: string };
   allowLegacyMac?: boolean;
   /** 端点列表（至少含 shell；空缺兜底在 server 侧 ensure_default_endpoints）。 */
   endpoints: SshEndpoint[];

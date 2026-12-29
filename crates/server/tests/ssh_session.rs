@@ -131,6 +131,7 @@ fn server_config() -> server::Config {
 
 fn record(id: &str, host: &str, port: u16) -> SshHostRecord {
     SshHostRecord {
+        sudo: None,
         allow_legacy_mac: false,
         id: id.into(),
         host: host.into(),
@@ -760,6 +761,7 @@ async fn ssh_nickname_resolves_in_addressing() {
     ));
     let ssh = Arc::new(SshManager::empty());
     ssh.update_registry(vec![SshHostRecord {
+        sudo: None,
         allow_legacy_mac: false,
         id: "uuid-ssh-1".into(),
         host: "192.0.2.60".into(),

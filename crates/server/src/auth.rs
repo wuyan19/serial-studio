@@ -27,6 +27,18 @@ pub(crate) fn audit(event: Value) {
     }
     tracing::warn!("凭据审计写入失败");
 }
+/// Desktop only. Never send request fields to the system notification history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    ConfirmPassword,
+    ProvidePassword,
+    ApproveSudo,
+}
+
+pub fn subscribe_notices(state: &AppState) -> tokio::sync::broadcast::Receiver<Notice> {
+    state.access.notices.subscribe()
+}
+
 #[derive(Default)]
 pub struct Broker(Mutex<Vec<Request>>);
 
@@ -101,6 +113,20 @@ pub fn revoke(state: &AppState, session: Option<&str>) {
     {
         if r.cancel.is_some() || r.until.is_some() || r.status == "approval_required" {
             r.revoke()
+        }
+    }
+}
+
+pub(crate) fn revoke_credential(state: &AppState, id: &str) {
+    use ssh::SshAuthRecord::{Encrypted, Shared};
+    let mut list = state.access.broker.0.lock().unwrap();
+    for r in list.iter_mut() {
+        let login = matches!(&r.host.auth, Shared { credential_id, .. } | Encrypted { credential_id, .. } if credential_id == id);
+        let sudo = r.host.sudo.as_ref().is_some_and(|s| s.id == id);
+        if (login || sudo)
+            && (r.cancel.is_some() || r.until.is_some() || r.status == "approval_required")
+        {
+            r.revoke();
         }
     }
 }
@@ -328,5 +354,8 @@ pub(crate) fn call(
     }
     let response = r.response();
     list.push(r);
+    if permitted.is_none() {
+        let _ = state.access.notices.send(Notice::ApproveSudo);
+    }
     response
 }

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { DeviceManager, type ManagerTarget } from "./components/device-manager";
+import { inventory, pending, useDeviceLinks, withoutMember } from "./device-links";
 import type {
   ActionId,
   ConnConfig,
@@ -37,7 +39,6 @@ import {
   mergeChunks,
   parsePortId,
   persistMacros,
-  persistRemotes,
   validateRemoteNickname,
   persistScriptArgs,
   persistScripts,
@@ -284,6 +285,8 @@ export default function App() {
   const [portDetail, setPortDetail] = useState<PortId | null>(null);
   // ===== SSH 设备（注册表在所连 server 侧；经 transport ssh_* 面读写） =====
   const [sshHosts, setSshHosts] = useState<SshHost[]>([]);
+  const [manager, setManager] = useState<ManagerTarget | null>(null);
+  const [sshReady, setSshReady] = useState(false);
   const [sshManagerOpen, setSshManagerOpen] = useState(false);
   /** 独立编辑弹窗的设备（右键「编辑设备」/认证失败弹窗直达，不经管理列表）；null = 关。 */
   const [sshEditDirect, setSshEditDirect] = useState<{ host: SshHost; duplicate?: boolean } | null>(null);
@@ -433,6 +436,7 @@ export default function App() {
     if (errorTimer.current !== null) clearTimeout(errorTimer.current);
     errorTimer.current = window.setTimeout(() => setErrorMsg(""), ms);
   }, []);
+  const { links, problem: linksProblem, update: updateLinks, adopt: adoptLinks } = useDeviceLinks(isLocal, libError);
   // ===== 运行结果 toast:宏/脚本完成时若对应面板不可见,右下角浮出结果,点击打开面板;
   // 也承载连接反馈等无面板消息(panel 省略,点击仅关闭) =====
   type Toast = { id: number; ok: boolean; text: string; panel?: "macros" | "scripts" };
@@ -1023,8 +1027,11 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
         if (isLocal) {
           const { list, renamed } = alignRemotesId(remotesRef.current, devices);
           if (renamed.size > 0) {
+            remotesRef.current = list;
             setRemotes(list);
-            persistRemotes(list);
+            // Device validation resolves the new instance ID from the persisted service list.
+            void tauriInvoke("save_remotes", {remotes: list})
+              .then(() => adoptLinks(renamed)).catch(e => libError(String(e)));
             // 折叠键跟随替换(旧占位 id 的展开态迁移到学习 id)
             setExpandedRemotes((prev) => {
               const next = new Set<string>();
@@ -1149,7 +1156,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
         });
       }),
     ];
-  }, [openPort, prunePort, reloadMacros, reloadScripts, libError, pushToast]);
+  }, [openPort, prunePort, reloadMacros, reloadScripts, libError, pushToast, adoptLinks]);
 
   // 本地 Transport 常驻（devId="local"）：IPC 不随 connConfig 重连——重建会丢 per-port RX Channel，
   // 导致改服务监听设置后串口"变哑"（发得出收不到，重开才好）。重建窗口还会丢
@@ -1195,6 +1202,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     // 注册表生灭,不重拉则被删设备的行残留(侧栏幽灵卡)。
     const un1 = t.onSshHosts((hosts) => {
       setSshHosts(hosts);
+      setSshReady(true);
       t.list();
     });
     void t.sshList().catch(() => {/* 拉取失败:onError 已有通用提示 */});
@@ -1348,6 +1356,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     if (!isLocal) return;
     tauriInvoke<RemoteDevice[]>("load_remotes")
       .then((loaded) => {
+        remotesRef.current = loaded;
         setRemotes(loaded);
         setExpandedRemotes(new Set(loaded.map((r) => r.id)));
         setRemotesReady(true);
@@ -1689,9 +1698,6 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     doRun(name, {});
   };
 
-  /** 添加远程设备：生成稳定 UUID + 持久化（桌面）+ 默认展开（触发按需连接）。
-   *  重复地址由 RemoteDialog 内联拦截(含 Enter 路径),此处再兜一层防御——
-   *  校验只在 UI 入口做等于只拦鼠标不拦键盘。 */
   const openSecureAccess = async (suggestedPort?: number) => {
     if (secureWeb) {
       setAccessCheck((value) => value + 1);
@@ -1733,26 +1739,40 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     } catch { libError("无法打开目标设备的验证页面"); }
   };
 
-  const addRemoteDevice = (input: { host: string; port: number; nickname?: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean }) => {
-    const host = input.host.trim();
-    if (!host) return false;
-    if (remotes.some((r) => r.host === host && r.port === input.port)) return false;
-    const id = crypto.randomUUID();
-    const dev: RemoteDevice = { id, host, port: input.port, nickname: input.nickname?.trim() || undefined, securePort: input.securePort, tlsOnly: input.tlsOnly, verifyHttp: input.verifyHttp };
-    // 持久化在 updater 外调(StrictMode 双跑 updater,副作用内嵌会双发 save_remotes);
-    // 重复地址已在上面拦截,这里基于当前闭包 remotes 计算即无并发风险。
-    setRemotes((prev) => [...prev, dev]);
-    if (isLocal) {
-      if ((dev.securePort !== undefined && !dev.tlsOnly) || dev.verifyHttp) {
-        void tauriInvoke("save_remotes", { remotes: [...remotes, dev] }).then(() => setRemoteAccess(dev)).catch((error) => {
-          setRemotes((current) => current.filter((item) => item.id !== dev.id));
-          libError(`保存远程设备失败：${String(error)}`);
-        });
-      } else {
-        void persistRemotes([...remotes, dev]);
-      }
+  const saveService = async (dev: RemoteDevice, isNew: boolean) => {
+    if (!remotesReady) throw new Error("远程服务列表尚未加载");
+    const list = remotesRef.current;
+    const old = list.find(r => r.id === dev.id);
+    if (!isNew && !old) throw new Error("远程服务已变更，请重新打开编辑器");
+    const others = list.filter(r => r.id !== dev.id);
+    const error = validateRemoteNickname(dev.nickname ?? "", others);
+    if (error) throw new Error(error);
+    if (others.some(r => r.host === dev.host && r.port === dev.port)) throw new Error("该服务地址已存在");
+    const changed = !old || dev.host !== old.host || dev.port !== old.port || dev.securePort !== old.securePort ||
+      !!dev.tlsOnly !== !!old.tlsOnly || !!dev.verifyHttp !== !!old.verifyHttp;
+    if (changed && old && [...groupOfPort.keys()].some(pid => parsePortId(pid).devId === dev.id)) {
+      throw new Error("请先关闭该服务的终端标签，再修改地址或验证方式");
     }
-    setExpandedRemotes((prev) => new Set(prev).add(id)); // 默认展开 → 引用计数 effect 建连
+    const next = isNew ? [...list, dev] : list.map(r => r.id === dev.id ? dev : r);
+    await tauriInvoke("save_remotes", { remotes: next });
+    remotesRef.current = next;
+    setRemotes(next);
+    if (isNew) setExpandedRemotes(prev => new Set(prev).add(dev.id));
+    if (changed && ((dev.securePort !== undefined && !dev.tlsOnly) || dev.verifyHttp)) setRemoteAccess(dev);
+  };
+  // Share links and the remote-window dialog both add an independent connection.
+  const addRemoteDevice = (input: Omit<RemoteDevice, "id">) => {
+    const host = input.host.trim();
+    if (!host || remotes.some(r => r.host === host && r.port === input.port)) return false;
+    const dev: RemoteDevice = {
+      id: crypto.randomUUID(), host, port: input.port, nickname: input.nickname?.trim() || undefined,
+      securePort: input.securePort, tlsOnly: input.tlsOnly, verifyHttp: input.verifyHttp,
+    };
+    if (isLocal) void saveService(dev, true).catch(e => libError(String(e)));
+    else {
+      setRemotes(prev => [...prev, dev]);
+      setExpandedRemotes(prev => new Set(prev).add(dev.id));
+    }
     return true;
   };
   const addRemote = () => {
@@ -1777,20 +1797,27 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     }
     const nick = nickname.trim() || undefined;
     if ((dev.nickname?.trim() || undefined) === nick) return; // 未变
-    const next = remotes.map((r) => (r.id === dev.id ? { ...r, nickname: nick } : r));
-    setRemotes(next);
-    if (isLocal) persistRemotes(next);
+    if (isLocal) void saveService({ ...dev, nickname: nick }, false).catch(e => libError(String(e)));
+    else setRemotes(remotes.map(r => r.id === dev.id ? { ...r, nickname: nick } : r));
   };
 
   /** 删除远程设备：关其所有 Tab + 显式销毁 transport（引用计数 effect 不再遍历已删 devId）+ 移出列表。 */
   const removeRemote = (dev: RemoteDevice) => {
     setConfirmState({
-      title: "删除远程设备",
+      title: "删除远程服务",
       icon: <IconTrash />,
-      message: `删除远程设备「${dev.nickname?.trim() || `${dev.host}:${dev.port}`}」？将关闭其所有打开的串口标签。`,
+      message: `删除远程服务「${dev.nickname?.trim() || `${dev.host}:${dev.port}`}」？将关闭其所有打开的串口标签。`,
       confirmText: "删除",
       tone: "danger",
-      onConfirm: () => {
+      onConfirm: async () => {
+        setConfirmState(null);
+        if (isLocal) {
+          const next = remotesRef.current.filter(r => r.id !== dev.id);
+          try { await tauriInvoke("save_remotes", { remotes: next }); }
+          catch (e) { libError(String(e)); return; }
+          remotesRef.current = next;
+          void updateLinks(links => withoutMember(links, `service:${dev.id}`)).catch(e => libError(String(e)));
+        }
         [...groupOfPort.keys()].filter((p) => parsePortId(p).devId === dev.id).forEach(prunePort);
         if (isLocal) {
           // 桌面:设备在后端——save_remotes 的落盘钩子触发 update_registry(断连+移除)
@@ -1804,35 +1831,34 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
           dispatch({ type: "teardown_dev", devId: dev.id });
         }
         setRemotes((prev) => prev.filter((r) => r.id !== dev.id));
-        if (isLocal) persistRemotes(remotes.filter((r) => r.id !== dev.id)); // updater 外持久化(同 addRemote)
         setExpandedRemotes((prev) => {
           const n = new Set(prev);
           n.delete(dev.id);
           return n;
         });
-        setConfirmState(null);
       },
     });
   };
 
   // ===== SSH 设备动作（注册表/测试/实例分配全走 transport——数据在所连 server 侧） =====
 
-  const openSshManager = () => {
-    setSshManagerOpen(true);
+  const openRemoteManager = () => isLocal ? setManager({}) : setRemoteOpen(true);
+  const saveSsh = async (host: SshHost, isNew: boolean) => {
+    const transport = cmdTransport();
+    if (!transport || (isLocal && !sshReady)) throw new Error("SSH 列表尚未就绪，请稍后重试");
+    if (!isNew && !sshHosts.some(h => h.id === host.id)) throw new Error("该 SSH 连接已被删除");
+    const next = isNew
+      ? [...sshHosts, { ...host, id: host.id || crypto.randomUUID() }]
+      : sshHosts.map(h => h.id === host.id ? host : h);
+    await transport.sshSave(next);
+    setSshTests(prev => { const n = new Map(prev); n.delete(host.id); return n; });
   };
 
-  /** 保存（添加/编辑）SSH 设备：全量覆盖 server 侧注册表；乐观更新，失败回滚。 */
   const commitSshHost = async (host: SshHost, isNew: boolean) => {
-    const transport = cmdTransport();
-    if (!transport) { libError("连接不可用，请先连接服务"); return false; }
-    const next = isNew
-      ? [...sshHosts, { ...host, id: crypto.randomUUID() }]
-      : sshHosts.map((h) => (h.id === host.id ? host : h));
     try {
-      await transport.sshSave(next);
+      await saveSsh(host, isNew);
       return true;
     } catch (e) {
-      setSshHosts(sshHosts);
       libError(`保存 SSH 设备失败：${String(e)}`);
       return false;
     }
@@ -1841,25 +1867,23 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
   /** 删除 SSH 设备（确认弹窗拦截）。 */
   const deleteSshHost = (host: SshHost) => {
     setConfirmState({
-      title: "删除 SSH 设备",
+      title: "删除 SSH 连接",
       icon: <IconTrash />,
-      message: `删除 SSH 设备「${host.nickname?.trim() || `${host.username}@${host.host}`}」？`,
+      message: `删除 SSH 连接「${host.nickname?.trim() || `${host.username}@${host.host}`}」？`,
       confirmText: "删除",
       tone: "danger",
       onConfirm: () => {
         void (async () => {
           const next = sshHosts.filter((h) => h.id !== host.id);
-          setSshHosts(next);
-          setSshTests((prev) => {
-            const n = new Map(prev);
-            n.delete(host.id);
-            return n;
-          });
           try {
-            await cmdTransport()?.sshSave(next);
+            const transport = cmdTransport();
+            if (!transport) throw new Error("连接不可用");
+            await transport.sshSave(next);
+            if (!isLocal) setSshHosts(next);
+            setSshTests(prev => { const n = new Map(prev); n.delete(host.id); return n; });
+            if (isLocal) void updateLinks(links => withoutMember(links, `ssh:${host.id}`)).catch(e => libError(String(e)));
           } catch (e) {
-            setSshHosts(sshHosts);
-            libError(`删除 SSH 设备失败：${String(e)}`);
+            libError(`删除 SSH 连接失败：${String(e)}`);
           }
         })();
         setConfirmState(null);
@@ -1949,7 +1973,10 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     if (!host) return;
     if (readOnlySsh && action !== "connect") return;
     if (action === "connect") void newShellSession(devId);
-    else if (action === "edit" || action === "duplicate") setSshEditDirect({ host, duplicate: action === "duplicate" });
+    else if (action === "edit" || action === "duplicate") {
+      if (isLocal) setManager({ key: `ssh:${host.id}`, action });
+      else setSshEditDirect({ host, duplicate: action === "duplicate" });
+    }
     else deleteSshHost(host);
   };
 
@@ -2152,7 +2179,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     "port.refresh": refreshPorts,
     "settings.open": () => setSettingsCategory("connection"),
     "about.open": () => setSettingsCategory("about"),
-    "remote.open": () => setRemoteOpen(true),
+    "remote.open": openRemoteManager,
     "macro.palette": () => setMacroPaletteOpen(true),
     "script.palette": () => setScriptPaletteOpen(true),
     "port.palette": () => setPortPaletteOpen(true),
@@ -2175,7 +2202,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     settingsCategory ||
     skillOpen ||
     pendingRun ||
-    remoteOpen ||
+    manager || remoteOpen ||
     remoteAccess ||
     webAccessRequired ||
     showWebAccess ||
@@ -2317,15 +2344,16 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
           onNew={() => sidebarPanel === "ports"
             ? readOnlySsh ? setPortPaletteOpen(true) : setConnectionLauncherOpen(true)
             : sidebarPanel === "macros" ? openMacroEditor(null) : openScriptEditor(null)}
-          onRemote={isTauri() ? () => setRemoteOpen(true) : undefined}
+          onRemote={isTauri() ? openRemoteManager : undefined}
+          remoteLabel={isLocal ? "设备与连接" : undefined}
           onShare={() => setShareOpen(true)}
           width={sidebarWidth}
           tools={<WorkspaceSettingsMenu onOpen={setSettingsCategory} />}
           view={sidebarPanel === "ports" ? {
-            label: listView === "default" ? "默认" : "分组",
+            label: listView === "default" ? "按设备" : "按分组",
             items: [
-              { label: "默认", checked: listView === "default", onSelect: () => setListView("default") },
-              { label: "分组", checked: listView === "groups", onSelect: () => setListView("groups") },
+              { label: "按设备", checked: listView === "default", onSelect: () => setListView("default") },
+              { label: "按分组", checked: listView === "groups", onSelect: () => setListView("groups") },
             ],
           } : undefined}
           onRefresh={sidebarPanel === "ports" ? () => { refreshPorts(); sharedGroups.reload(); } : undefined}
@@ -2359,6 +2387,8 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
               onToggleCustomGroup={sharedGroups.toggleCollapsed}
               visible={activity !== null}
               portGroups={portGroups}
+              links={inventory(sshHosts, remotes, links).flatMap(d => d.link && !pending(d) ? [d.link] : [])}
+              onManage={isLocal ? key => setManager({ key }) : undefined}
               query={sidebarQuery}
               remotes={remotes}
               portCollapsed={portCollapsed}
@@ -2667,7 +2697,8 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
       {connectionLauncherOpen && <ConnectionLauncher
         onClose={() => setConnectionLauncherOpen(false)}
         onSerial={() => { setConnectionLauncherOpen(false); setPortPaletteOpen(true); }}
-        onSsh={() => { setConnectionLauncherOpen(false); openSshManager(); }}
+        local={isLocal}
+        onSsh={() => { setConnectionLauncherOpen(false); if (isLocal) setManager({}); else setSshManagerOpen(true); }}
       />}
 
       {/* 串口配置对话框（key=pendingPort：换端口重挂，别名输入状态重置） */}
@@ -2829,6 +2860,15 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
           setSharedDevice(null);
         }}
         onCancel={() => setSharedDevice(null)}
+      />}
+      {manager && isLocal && <DeviceManager
+        key={JSON.stringify(manager)} target={manager} hosts={sshHosts} remotes={remotes}
+        links={links} problem={linksProblem} update={updateLinks}
+        online={devOnline} testOf={id => sshTests.get(id)}
+        saveSsh={saveSsh} saveService={saveService}
+        onTest={testSsh} onOpen={id => onSshAction(id, "connect")} onDelete={deleteSshHost}
+        onVerify={setRemoteAccess} onReconnect={reconnectRemote} onDisconnect={disconnectRemote}
+        onRemove={removeRemote} onClose={() => setManager(null)}
       />}
       {remoteOpen && (
         <RemoteDialog
@@ -3075,7 +3115,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
               onRetryPassword={(pw, save) => void retrySshAuth(sshIssue, pw, save)}
               onEdit={() => {
                 setSshIssue(null);
-                setSshEditDirect({ host });
+                onSshAction(host.id, "edit");
               }}
               onCancel={() => setSshIssue(null)}
             />

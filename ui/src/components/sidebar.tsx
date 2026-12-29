@@ -1,5 +1,6 @@
 /** Sidebar panels keep display preferences separate from application operations. */
 import { useEffect, useRef, useState, type RefObject } from "react";
+import type { ConnectionKey, DeviceLink } from "../device-links";
 import type { DeviceView, PortId, PortInfo, PortRow, RemoteDevice } from "../types";
 import { displayPortName, getMode, groupBy } from "../lib";
 import { connectionRows, defaultConnectionSections, selectSshPort, type ConnectionListRow } from "../connection-list";
@@ -63,6 +64,8 @@ export type DeviceDetailTarget =
 /** 端口面板：设备分组卡 + 端口行（点开/附加/重连、别名 inline 编辑、强制关闭）。 */
 export function PortsPanel({
   portGroups,
+  links = [],
+  onManage,
   remotes,
   portCollapsed,
   onTogglePortGroup,
@@ -105,6 +108,8 @@ export function PortsPanel({
   onToggleCustomGroup: (name: string) => void;
   query?: string;
   visible?: boolean;
+  links?: DeviceLink[];
+  onManage?: (key: ConnectionKey) => void;
   portGroups: PortGroupView[];
   remotes: RemoteDevice[];
   portCollapsed: Set<string>;
@@ -235,9 +240,10 @@ export function PortsPanel({
       { sep: true },
       { label: "设备详情", onSelect: () => onShowDeviceDetail(group.external && group.meta ? { kind: "meta", device: group.meta } : { kind: "ssh", devId: group.devId }) },
       ...(!group.external && !readOnlySsh ? [
-        { label: "编辑设备", onSelect: () => onSshAction(group.devId, "edit") },
-        { label: "复制设备", onSelect: () => onSshAction(group.devId, "duplicate") },
-        { label: "删除设备", onSelect: () => onSshAction(group.devId, "delete") },
+        ...(onManage ? [{ label: "设备与连接", onSelect: () => onManage(`ssh:${group.devId}`) }] : []),
+        { label: onManage ? "编辑 SSH 连接" : "编辑设备", onSelect: () => onSshAction(group.devId, "edit") },
+        { label: onManage ? "复制为新设备" : "复制设备", onSelect: () => onSshAction(group.devId, "duplicate") },
+        { label: onManage ? "删除 SSH 连接" : "删除设备", onSelect: () => onSshAction(group.devId, "delete") },
       ] : []),
       ...(selected ? portMenuItems(selected) : []),
       ...(grouping.names.length ? [{ sep: true }, ...sshMembershipItems(devices.find((device) => device.devId === group.devId) ?? group)] : []),
@@ -322,48 +328,94 @@ export function PortsPanel({
   const sections = listView === "default"
     ? defaultConnectionSections(devices, new Set(remotes.map((remote) => remote.id)))
     : [];
-  const topLevelIds = sections.map(({ group }) => group.devId);
-  const defaultRows = sections.map(({ group, sshChildren }) => {
+  // Only wrap directly configured connections, after relayed SSH rows have been routed.
+  const owners = new Map(links.flatMap(d => d.members.map(key => [key, d] as const)));
+  const roots = new Map<string, { link?: DeviceLink; items: typeof sections }>();
+  for (const section of sections) {
+    const g = section.group;
+    const link = g.external || g.devId === "local" ? undefined : owners.get(g.kind === "ssh" ? `ssh:${g.devId}` : `service:${g.devId}`);
+    const id = link && link.members.length > 1 ? "device:" + link.id : g.devId;
+    const root = roots.get(id) ?? { link, items: [] as typeof sections };
+    root.items.push(section);
+    roots.set(id, root);
+  }
+  const topLevelIds = [...roots.keys()];
+  const renderSection = ({ group, sshChildren }: typeof sections[number], dragScope: string, ids: string[], filter: string, rootId = group.devId, title = group.label) => {
     if (group.kind === "ssh") {
-      const [row] = connectionRows([group], grouping, null, query);
-      return row?.kind === "ssh" ? renderSsh(row, "devices", topLevelIds, true) : null;
+      const [row] = connectionRows([group], grouping, null, filter);
+      return row?.kind === "ssh" ? renderSsh(row, dragScope, ids, true) : null;
     }
-    const scope = deviceScope(group.devId);
+    const scope = deviceScope(rootId);
     const children = [group, ...sshChildren];
     const allRows = order.sort(scope, connectionRows(children, grouping, null, ""), rowKey);
     const rowIds = allRows.map(rowKey);
+    const search = filter.trim().toLocaleLowerCase();
     const parentMatches = `${group.label} ${group.detail ?? ""}`.toLocaleLowerCase().includes(search);
-    const visibleIds = new Set(connectionRows(children, grouping, null, parentMatches ? "" : query).map(rowKey));
+    const visibleIds = new Set(connectionRows(children, grouping, null, parentMatches ? "" : filter).map(rowKey));
     const visibleRows = allRows.filter((row) => visibleIds.has(rowKey(row)));
     if (!visibleRows.length && search && !parentMatches) return null;
     const dev = remotes.find((remote) => remote.id === group.devId);
     const canRename = Boolean(dev && getMode() === "local");
     const details = () => onShowDeviceDetail(group.external && group.meta ? { kind: "meta", device: group.meta } : dev ? { kind: "remote", dev } : { kind: "local" });
-    const collapsed = !search && portCollapsed.has(group.devId);
-    return <div key={`device:${group.devId}`} className="macro-group port-group">
+    const collapsed = !query.trim() && portCollapsed.has(rootId);
+    const needsVerification = ((dev?.securePort && !dev.tlsOnly) || dev?.verifyHttp) && group.online !== true;
+    return <div key={`device:${rootId}`} className="macro-group port-group">
       <GroupHead
-        dragProps={order.bind("devices", group.devId, topLevelIds)}
-        name={group.label} count={visibleRows.length} collapsed={collapsed}
-        onToggle={() => onTogglePortGroup(group.devId)}
+        dragProps={order.bind(dragScope, rootId, ids)}
+        name={title} count={visibleRows.length} collapsed={collapsed}
+        onToggle={() => onTogglePortGroup(rootId)}
         leading={<span className={`dot ${group.online === true ? "on" : group.online === false ? "off" : ""}`} />}
         title={dev ? `${dev.host}:${dev.port}` : group.detail}
         onRename={canRename && dev ? (name) => onRenameRemote(dev, name) : undefined}
-        renameLabel="重命名设备" renameInitial={dev?.nickname ?? ""} renamePlaceholder="设备昵称(留空显示地址)"
+        renameLabel={onManage ? "修改服务昵称" : "重命名设备"} renameInitial={dev?.nickname ?? ""} renamePlaceholder="设备昵称(留空显示地址)"
         menuHidden={!dev && group.devId !== "local" && !group.external}
         extraMenuItems={[
           { label: "设备详情", onSelect: details },
+          ...(dev && onManage ? [{ label: "设备与连接", onSelect: () => onManage(`service:${dev.id}`) }] : []),
           ...(dev && onVerifyRemote ? [{ label: "远程访问验证", onSelect: () => onVerifyRemote(dev) }] : []),
           ...(dev ? [
-            { label: group.online === true ? "断开设备" : "重连设备", onSelect: () => group.online === true ? onDisconnectRemote(dev) : onReconnectRemote(dev) },
-            { label: "删除设备", danger: true, onSelect: () => onRemoveRemote(dev) },
+            { label: group.online === true ? "断开服务" : "重连服务", onSelect: () => group.online === true ? onDisconnectRemote(dev) : onReconnectRemote(dev) },
+            { label: onManage ? "删除远程服务" : "删除设备", danger: true, onSelect: () => onRemoveRemote(dev) },
           ] : []),
         ]}
       />
       {!collapsed && <div className="connection-tree__children">
-        {visibleRows.length ? visibleRows.map((row) => row.kind === "ssh" ? renderSsh(row, scope, rowIds) : renderSerial(group, row.port, false, scope, rowIds)) :
-          ((dev?.securePort && !dev.tlsOnly) || dev?.verifyHttp) && group.online !== true && onVerifyRemote ? <button className="btn" onClick={() => onVerifyRemote(dev)}>输入验证码</button> :
-          <p className="sidebar__empty">{group.online === false ? "未连接" : group.online === undefined && group.devId !== "local" ? "连接中…" : "无可用端口"}</p>}
+        {visibleRows.map((row) => row.kind === "ssh" ? renderSsh(row, scope, rowIds) : renderSerial(group, row.port, false, scope, rowIds))}
+        {dev && needsVerification && onVerifyRemote ? <button className="btn" onClick={() => onVerifyRemote(dev)}>输入验证码</button> :
+          !visibleRows.length && <p className="sidebar__empty">{group.online === false ? "未连接" : group.online === undefined && group.devId !== "local" ? "连接中…" : "无可用端口"}</p>}
       </div>}
+    </div>;
+  };
+  const defaultRows = order.sort("devices", topLevelIds, id => id).map(id => {
+    const { link, items } = roots.get(id)!;
+    if (!link) return renderSection(items[0], "devices", topLevelIds, query);
+    if (link.members.length === 1) {
+      const item = items[0];
+      return renderSection({ ...item, group: { ...item.group, label: link.name } }, "devices", topLevelIds, query);
+    }
+    const filter = link.name.toLocaleLowerCase().includes(search) ? "" : query;
+    const service = items.find(item => item.group.kind !== "ssh");
+    const logins = items.filter(item => item.group.kind === "ssh").map(({group}) =>
+      group.label === link.name && group.detail ? {...group, label:group.detail} : group);
+    // The sole service supplies the device header's status and actions. Its
+    // serial ports, relayed SSH and direct logins share one sortable list.
+    if (service) {
+      return renderSection({ ...service, sshChildren: [...service.sshChildren, ...logins] },
+        "devices", topLevelIds, filter, id, link.name);
+    }
+    const scope = deviceScope(id);
+    const ordered = order.sort(scope, logins, g => g.devId);
+    const ids = ordered.map(g => g.devId);
+    const rows = ordered.map(group => renderSection({group, sshChildren: []}, scope, ids, filter)).filter(Boolean);
+    if (!rows.length) return null;
+    const collapsed = !search && portCollapsed.has(id);
+    const first = items[0].group;
+    return <div key={id} className="macro-group port-group">
+      <GroupHead name={link.name} count={rows.length} collapsed={collapsed}
+        dragProps={order.bind("devices", id, topLevelIds)}
+        leading={<span className="dot" />} onToggle={() => onTogglePortGroup(id)}
+        extraMenuItems={[{ label: "设备与连接", onSelect: () => onManage?.(first.kind === "ssh" ? `ssh:${first.devId}` : `service:${first.devId}`) }]} />
+      {!collapsed && <div className="connection-tree__children">{rows}</div>}
     </div>;
   });
 
@@ -405,7 +457,7 @@ export function PortsPanel({
             }}
             onDissolve={() => { void updateGroups({ type: "dissolve", name: customName }); }}
           />
-          {!collapsed && <div className="connection-tree__children">{bucket.rows.length ? bucket.rows.map((row) => row.kind === "ssh" ? renderSsh(row, scope, ids) : renderSerial(row.group, row.port, true, scope, ids)) : <p className="sidebar__empty">{search ? "没有匹配的连接" : "在默认视图右键串口或 SSH 设备可添加到此分组"}</p>}</div>}
+          {!collapsed && <div className="connection-tree__children">{bucket.rows.length ? bucket.rows.map((row) => row.kind === "ssh" ? renderSsh(row, scope, ids) : renderSerial(row.group, row.port, true, scope, ids)) : <p className="sidebar__empty">{search ? "没有匹配的连接" : "在“按设备”视图右键串口或 SSH 登录可添加到此分组"}</p>}</div>}
         </div>;
       })}
     </div>

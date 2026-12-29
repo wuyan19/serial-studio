@@ -28,6 +28,19 @@ impl SensitiveInput {
 fn confirm() -> bool {
     true
 }
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    Interactive,
+    Login,
+    Sudo,
+    KeyPassphrase,
+}
+
+fn original_purposes() -> Vec<Purpose> {
+    vec![Purpose::Interactive]
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Credential {
     pub id: String,
@@ -35,6 +48,8 @@ pub struct Credential {
     pub description: String,
     #[serde(default = "confirm")]
     pub require_confirmation: bool,
+    #[serde(default)]
+    pub purposes: Vec<Purpose>,
 }
 impl Credential {
     fn key(&self) -> Result<String, String> {
@@ -84,21 +99,28 @@ impl Registry {
     fn index(&self) -> Result<Index, String> {
         match fs::read(&self.0) {
             Ok(raw) => {
-                let i: Index = serde_json::from_slice(&raw).map_err(|_| "密码目录损坏")?;
-                if i.version != 1 {
+                let mut i: Index = serde_json::from_slice(&raw).map_err(|_| "密码目录损坏")?;
+                if i.version == 1 {
+                    for row in &mut i.credentials {
+                        row.purposes = original_purposes();
+                    }
+                } else if i.version != 2 || i.credentials.iter().any(|row| row.purposes.is_empty())
+                {
                     return Err("不支持的密码目录版本".into());
                 }
                 Ok(i)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Index {
-                version: 1,
+                version: 2,
                 credentials: vec![],
                 unverified: Default::default(),
             }),
             Err(_) => Err("无法读取密码目录".into()),
         }
     }
-    fn write_index(&self, index: Index) -> Result<(), String> {
+    fn write_index(&self, mut index: Index) -> Result<(), String> {
+        // Old binaries must reject SSH-only entries instead of treating them as interactive.
+        index.version = 2;
         let tmp = self.0.with_extension(Uuid::new_v4().to_string());
         let bytes = serde_json::to_vec_pretty(&index).unwrap();
         if fs::write(&tmp, bytes)
@@ -118,7 +140,21 @@ impl Registry {
         require_confirmation: bool,
         secret: Option<&SensitiveInput>,
     ) -> Result<Credential, String> {
+        self.save_for(id, name, description, require_confirmation, secret, None)
+    }
+    pub fn save_for(
+        &self,
+        id: Option<&str>,
+        name: String,
+        description: String,
+        require_confirmation: bool,
+        secret: Option<&SensitiveInput>,
+        purposes: Option<Vec<Purpose>>,
+    ) -> Result<Credential, String> {
         let _lock = EDIT.lock().unwrap();
+        if purposes.as_ref().is_some_and(Vec::is_empty) {
+            return Err("请选择至少一个用途".into());
+        }
         if !valid_name(&name)
             || description.len() > 512
             || description.chars().any(char::is_control)
@@ -144,6 +180,11 @@ impl Registry {
             None => None,
         };
         let row = Credential {
+            purposes: purposes.unwrap_or_else(|| {
+                old.as_ref()
+                    .map(|r| r.purposes.clone())
+                    .unwrap_or_else(original_purposes)
+            }),
             id: id
                 .map(str::to_owned)
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -191,7 +232,23 @@ impl Registry {
         }
         Ok(())
     }
+    pub fn permitted(&self, id: &str, purpose: Purpose) -> Result<Credential, String> {
+        self.list()?
+            .into_iter()
+            .find(|r| r.id == id && r.purposes.contains(&purpose))
+            .ok_or_else(|| "密码不可用或未授权此用途".into())
+    }
+    pub fn resolve_for(&self, id: &str, purpose: Purpose) -> Result<SensitiveInput, String> {
+        let row = self.permitted(id, purpose)?;
+        self.resolve_checked(&row)
+    }
     pub fn resolve(&self, row: &Credential) -> Result<SensitiveInput, String> {
+        if !row.purposes.contains(&Purpose::Interactive) {
+            return Err("未授权交互代填".into());
+        }
+        self.resolve_checked(row)
+    }
+    fn resolve_checked(&self, row: &Credential) -> Result<SensitiveInput, String> {
         let _lock = EDIT.lock().unwrap();
         if !self.list()?.contains(row) {
             return Err("凭据已变化".into());
@@ -209,9 +266,12 @@ mod tests {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&dir).unwrap();
         let registry = Registry::new(dir.clone());
-        fs::write(&registry.0, br#"{"version":1,"credentials":[]}"#).unwrap();
+        fs::write(&registry.0, br#"{"version":1,"credentials":[{"id":"old","name":"example","description":"","require_confirmation":false}]}"#).unwrap();
         let (_, policy) = registry.snapshot().unwrap();
         assert!(!policy.allow_list && !policy.allow_auto);
+        let old = registry.permitted("old", Purpose::Interactive).unwrap();
+        assert!(!old.require_confirmation);
+        assert!(registry.permitted("old", Purpose::Login).is_err());
         registry
             .set_policy(UnverifiedPolicy {
                 allow_auto: true,
@@ -220,6 +280,13 @@ mod tests {
             .unwrap();
         let (_, policy) = Registry::new(dir.clone()).snapshot().unwrap();
         assert!(!policy.allow_list && policy.allow_auto);
+        assert_eq!(registry.index().unwrap().version, 2);
+        fs::write(
+            &registry.0,
+            br#"{"version":2,"credentials":[{"id":"bad","name":"example","description":""}]}"#,
+        )
+        .unwrap();
+        assert!(registry.list().is_err());
         fs::remove_file(registry.0).unwrap();
         fs::remove_dir(dir).unwrap();
     }

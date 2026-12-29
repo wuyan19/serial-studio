@@ -154,10 +154,10 @@ fn client_config(record: &SshHostRecord) -> Arc<client::Config> {
 /// 信任并记录服务器指纹(确认弹窗的"信任并连接"):无锁定直连一次,记录即断。
 /// 只做 KEX 阶段的 host key 交换,不认证、不开通道。返回指纹供回显。
 pub fn trust_host_key(record: SshHostRecord) -> Result<String, String> {
-    trust_verified(record,None)
+    trust_verified(record, None)
 }
 
-pub fn trust_verified(record:SshHostRecord,expected:Option<&str>)->Result<String,String>{
+pub fn trust_verified(record: SshHostRecord, expected: Option<&str>) -> Result<String, String> {
     let seen = Arc::new(std::sync::Mutex::new(None));
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|_| "无 tokio 运行时(内部错误)".to_string())?;
@@ -175,7 +175,7 @@ pub fn trust_verified(record:SshHostRecord,expected:Option<&str>)->Result<String
         let Some((fp, _kt)) = seen.lock().unwrap().clone() else {
             return Err("未完成密钥交换(未取得指纹)".to_string());
         };
-        if expected.is_some_and(|expected| expected!=fp) {
+        if expected.is_some_and(|expected| expected != fp) {
             return Err("主机指纹与确认时不一致，拒绝保存".into());
         }
         store::remember_fingerprint(&record.host, record.port, &fp)
@@ -209,7 +209,9 @@ impl client::Handler for HostKeyChecker {
         let fp = fingerprint_of(key);
         let kt = key_type_of(key);
         match store::known_fingerprint(&self.host, self.port) {
-            Some(known) if known == fp && self.pin.as_ref().is_none_or(|pin| pin == &fp) => Ok(true),
+            Some(known) if known == fp && self.pin.as_ref().is_none_or(|pin| pin == &fp) => {
+                Ok(true)
+            }
             None => {
                 tracing::info!(
                     "SSH 首连 {}:{} 指纹未登记({kt} {fp}),拒绝待确认",
@@ -257,12 +259,16 @@ impl client::Handler for TrustAndRecordChecker {
 }
 
 /// Key exchange only. Never authenticate or persist a fingerprint.
-pub async fn probe_key(record: &SshHostRecord) -> Result<String,String> {
+pub async fn probe_key(record: &SshHostRecord) -> Result<String, String> {
     let seen = Arc::new(std::sync::Mutex::new(None));
     let checker = TrustAndRecordChecker { seen: seen.clone() };
     let handle = tokio::time::timeout(CONNECT_TIMEOUT, connect_ssh(record, checker))
-        .await.map_err(|_| "指纹探测超时")?.map_err(|_| "SSH 密钥交换失败")?;
-    let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "").await;
+        .await
+        .map_err(|_| "指纹探测超时")?
+        .map_err(|_| "SSH 密钥交换失败")?;
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "done", "")
+        .await;
     let fp = seen.lock().unwrap().take().ok_or("未取得指纹")?;
     Ok(fp.0)
 }
@@ -277,6 +283,7 @@ async fn measure_local_ssh() {
         username: String::new(),
         nickname: None,
         auth: store::SshAuthRecord::Agent,
+        sudo: None,
         allow_legacy_mac: false,
         endpoints: vec![],
     };
@@ -290,7 +297,9 @@ async fn measure_local_ssh() {
         .unwrap();
     assert!(seen.lock().unwrap().is_some());
     println!("SSH key exchange {:?}", start.elapsed());
-    let _ = handle.disconnect(russh::Disconnect::ByApplication, "done", "").await;
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "done", "")
+        .await;
 }
 
 // ===== 连接与认证 =====
@@ -299,13 +308,23 @@ pub(crate) async fn connect_and_auth(
     record: &SshHostRecord,
 ) -> Result<Handle<HostKeyChecker>, SshOpenError> {
     let pin = match &record.auth {
-        SshAuthRecord::Credential {fingerprint,..} => Some(fingerprint.clone()),
+        SshAuthRecord::Shared { fingerprint, .. }
+        | SshAuthRecord::Encrypted { fingerprint, .. }
+        | SshAuthRecord::Credential { fingerprint, .. } => Some(fingerprint.clone()),
         _ => None,
     };
-    connect_pinned(record,pin).await
+    connect_pinned(record, pin).await
 }
 
-pub(crate) async fn connect_pinned(record:&SshHostRecord,pin:Option<String>) -> Result<Handle<HostKeyChecker>,SshOpenError>{
+pub(crate) async fn connect_pinned(
+    record: &SshHostRecord,
+    pin: Option<String>,
+) -> Result<Handle<HostKeyChecker>, SshOpenError> {
+    let profile = if let SshAuthRecord::Config { alias } = &record.auth {
+        Some(super::profile::checked(alias, record).map_err(SshOpenError::into_freeform)?)
+    } else {
+        None
+    };
     let classified = Arc::new(std::sync::Mutex::new(None));
     let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let checker = HostKeyChecker {
@@ -314,27 +333,23 @@ pub(crate) async fn connect_pinned(record:&SshHostRecord,pin:Option<String>) -> 
             port: record.port,
             classified: Arc::clone(&classified),
         };
-        let mut handle = connect_ssh(record, checker)
-            .await
-            .map_err(|error| {
-                let hint = match &error {
-                    russh::Error::NoCommonAlgo {
-                        kind: russh::AlgorithmKind::Mac,
-                        theirs,
-                        ..
-                    } if !record.allow_legacy_mac
-                        && theirs.iter().any(|mac| mac == "hmac-sha1") =>
-                    {
-                        "。可在此 SSH 设备的编辑页面开启「允许旧版 MAC（hmac-sha1）」后重试。"
-                    }
-                    _ => "",
-                };
-                SshOpenError::into_freeform(format!(
-                    "连接 {}:{} 失败: {error}{hint}",
-                    record.host, record.port
-                ))
-            })?;
-        if !authenticate(&mut handle, record).await? {
+        let mut handle = connect_ssh(record, checker).await.map_err(|error| {
+            let hint = match &error {
+                russh::Error::NoCommonAlgo {
+                    kind: russh::AlgorithmKind::Mac,
+                    theirs,
+                    ..
+                } if !record.allow_legacy_mac && theirs.iter().any(|mac| mac == "hmac-sha1") => {
+                    "。可在此 SSH 设备的编辑页面开启「允许旧版 MAC（hmac-sha1）」后重试。"
+                }
+                _ => "",
+            };
+            SshOpenError::into_freeform(format!(
+                "连接 {}:{} 失败: {error}{hint}",
+                record.host, record.port
+            ))
+        })?;
+        if !authenticate(&mut handle, record, profile).await? {
             return Err(SshOpenError::AuthFailed {
                 method: auth_label(&record.auth).to_string(),
             });
@@ -362,9 +377,12 @@ pub(crate) async fn connect_pinned(record:&SshHostRecord,pin:Option<String>) -> 
 /// 认证方式短标签(状态展示/MCP serial_status 用)。pub:跨模块消费。
 pub fn auth_label(auth: &SshAuthRecord) -> &'static str {
     match auth {
-        SshAuthRecord::Key { .. } => "密钥",
+        SshAuthRecord::Auto { .. } => "自动",
+        SshAuthRecord::Config { .. } => "SSH Config",
+        SshAuthRecord::Shared { .. } => "密码",
+        SshAuthRecord::Encrypted { .. } | SshAuthRecord::Key { .. } => "密钥",
         SshAuthRecord::Agent => "Agent",
-        SshAuthRecord::Password { .. } | SshAuthRecord::Credential {..} => "密码",
+        SshAuthRecord::Password { .. } | SshAuthRecord::Credential { .. } => "密码",
     }
 }
 
@@ -384,21 +402,73 @@ fn expand_tilde(p: &str) -> String {
 async fn authenticate(
     handle: &mut Handle<HostKeyChecker>,
     record: &SshHostRecord,
+    profile: Option<super::profile::Profile>,
 ) -> Result<bool, SshOpenError> {
-    let user=record.username.as_str();
+    use ss_credentials::Purpose;
+    let user = record.username.as_str();
+    let resolve = |id: &str, fp: &str, purpose| {
+        if super::vault::fingerprint(record).as_deref() != Ok(fp) {
+            return Err(SshOpenError::into_freeform("凭据绑定不匹配".into()));
+        }
+        super::vault::registry()
+            .and_then(|reg| reg.resolve_for(id, purpose))
+            .map(|s| s.into_protected())
+            .map_err(SshOpenError::into_freeform)
+    };
     match &record.auth {
-        SshAuthRecord::Credential { credential_id, fingerprint } => {
-            if uuid::Uuid::parse_str(credential_id).is_err() || super::vault::fingerprint(record).as_ref()!=Ok(fingerprint) {
-                return Err(SshOpenError::into_freeform("凭据绑定不匹配".into()))
+        SshAuthRecord::Shared {
+            credential_id,
+            fingerprint,
+        } => {
+            let secret = resolve(credential_id, fingerprint, Purpose::Login)?;
+            handle
+                .authenticate_password(user, secret.as_str())
+                .await
+                .map(|r| r.success())
+                .map_err(|_| SshOpenError::into_freeform("SSH 认证失败".into()))
+        }
+        SshAuthRecord::Encrypted {
+            credential_id,
+            fingerprint,
+            key_path,
+        } => {
+            let secret = resolve(credential_id, fingerprint, Purpose::KeyPassphrase)?;
+            let key = load_secret_key(expand_tilde(key_path), Some(secret.as_str()))
+                .map_err(|_| SshOpenError::into_freeform("无法解密私钥".into()))?;
+            let hash = handle
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|_| SshOpenError::into_freeform("密钥协商失败".into()))?
+                .flatten();
+            handle
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                .await
+                .map(|r| r.success())
+                .map_err(|_| SshOpenError::into_freeform("密钥认证失败".into()))
+        }
+        SshAuthRecord::Credential {
+            credential_id,
+            fingerprint,
+        } => {
+            if uuid::Uuid::parse_str(credential_id).is_err()
+                || super::vault::fingerprint(record).as_ref() != Ok(fingerprint)
+            {
+                return Err(SshOpenError::into_freeform("凭据绑定不匹配".into()));
             }
-            let secret=super::vault::read(record,fingerprint,credential_id)
+            let secret = super::vault::read(record, fingerprint, credential_id)
                 .map_err(SshOpenError::into_freeform)?;
-            let result=handle.authenticate_password(user,secret.as_str()).await
-                .map_err(|_|SshOpenError::into_freeform("SSH 认证失败".into()))?;
+            let result = handle
+                .authenticate_password(user, secret.as_str())
+                .await
+                .map_err(|_| SshOpenError::into_freeform("SSH 认证失败".into()))?;
             Ok(result.success())
         }
         SshAuthRecord::Password { password } => {
-            if password.is_empty(){return Err(SshOpenError::into_freeform("旧密码未迁移，请在本机核验指纹并重新录入".into()))}
+            if password.is_empty() {
+                return Err(SshOpenError::into_freeform(
+                    "旧密码未迁移，请在本机核验指纹并重新录入".into(),
+                ));
+            }
             let r = handle
                 .authenticate_password(user, password.clone())
                 .await
@@ -420,12 +490,70 @@ async fn authenticate(
                 .map_err(|e| SshOpenError::into_freeform(e.to_string()))?;
             Ok(r.success())
         }
-        SshAuthRecord::Agent => {
-            // Windows=Pageant 命名管道,其余=SSH_AUTH_SOCK;逐身份尝试
+        SshAuthRecord::Agent | SshAuthRecord::Auto { .. } | SshAuthRecord::Config { .. } => {
+            if !matches!(record.auth, SshAuthRecord::Agent) {
+                let mut plan = profile.unwrap_or_default();
+                if let SshAuthRecord::Auto {
+                    keys,
+                    identities_only,
+                } = &record.auth
+                {
+                    plan.keys = keys.clone();
+                    plan.identities_only = *identities_only;
+                }
+                if plan.keys.is_empty() {
+                    plan.keys = ["id_ed25519", "id_ecdsa", "id_rsa"]
+                        .iter()
+                        .map(|file| format!("~/.ssh/{file}"))
+                        .collect();
+                }
+                for path in &plan.keys {
+                    let Ok(key) = load_secret_key(expand_tilde(path), None) else {
+                        continue;
+                    };
+                    let hash = handle
+                        .best_supported_rsa_hash()
+                        .await
+                        .map_err(|_| SshOpenError::into_freeform("密钥协商失败".into()))?
+                        .flatten();
+                    if handle
+                        .authenticate_publickey(
+                            user,
+                            PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                        )
+                        .await
+                        .map_err(|_| SshOpenError::into_freeform("密钥认证失败".into()))?
+                        .success()
+                    {
+                        return Ok(true);
+                    }
+                }
+                if plan.identities_only {
+                    return Ok(false);
+                }
+            }
+            // Keep existing Pageant setups working and support the Windows OpenSSH agent.
             #[cfg(windows)]
-            let mut agent = AgentClient::connect_pageant().await.map_err(|e| {
-                SshOpenError::into_freeform(format!("无法连接 SSH Agent(Pageant): {e}"))
-            })?;
+            let mut agent = {
+                let pageant_first = matches!(record.auth, SshAuthRecord::Agent);
+                let mut selected = None;
+                for pageant in [pageant_first, !pageant_first] {
+                    let result = if pageant {
+                        AgentClient::connect_pageant().await.map(|c| c.dynamic())
+                    } else {
+                        AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")
+                            .await
+                            .map(|c| c.dynamic())
+                    };
+                    if let Ok(client) = result {
+                        selected = Some(client);
+                        break;
+                    }
+                }
+                selected.ok_or_else(|| {
+                    SshOpenError::into_freeform("无法连接 Windows OpenSSH Agent 或 Pageant".into())
+                })?
+            };
             #[cfg(not(windows))]
             let mut agent = AgentClient::connect_env().await.map_err(|e| {
                 SshOpenError::into_freeform(format!("无法连接 SSH Agent(SSH_AUTH_SOCK): {e}"))

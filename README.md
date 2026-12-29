@@ -145,7 +145,8 @@ Runtime config lives next to the binary:
 | `ports.json` | per-port metadata (aliases) |
 | `macros.json` | macros |
 | `scripts.json` | script library |
-| `remotes.json` | remote devices |
+| `remotes.json` | remote services |
+| `device-links.json` | desktop device names and references to SSH and remote service connections |
 | `groups.json` | port groups |
 | `ssh_hosts.json` / `ssh_known_hosts.json` | SSH hosts & fingerprints |
 
@@ -154,8 +155,14 @@ Runtime config lives next to the binary:
 `POST /mcp` speaks JSON-RPC. Use `tools/list` for the current tool set, including port
 ownership, I/O, search, scripting and the script library. The `port` argument accepts a port name or alias.
 
-For SSH, use `port_open` with a registered endpoint. On Windows, configure login and sudo
-credentials in the local desktop SSH editor. Use `auth_actions`, `auth_run` and `auth_status`
+Open **Devices & connections** using the globe above Settings on desktop. Add SSH accounts
+and up to one remote Serial Studio service per host. Use groups for cross-host workflows.
+Matching hostnames stay separate by default. Unlinking preserves sessions and port keys.
+
+For SSH, use `port_open` with a registered endpoint. The desktop editor can reference a Host in
+`~/.ssh/config` or import its supported settings. On Windows, select stored credentials for
+login, private key decryption and sudo. Only credentials enabled for interactive input are
+available to MCP credential tools. Use `auth_actions`, `auth_run` and `auth_status`
 for approved sudo checks, service status and restarts. Never paste passwords into chat, scripts
 or tool arguments. On desktop, **Settings → Password Manager** stores global named credentials for
 local serial, remote public serial over WSS and SSH. Use `credential_list`, `credential_request`,

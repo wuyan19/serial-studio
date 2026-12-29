@@ -300,6 +300,18 @@ async fn library_patch(
     Ok(result)
 }
 
+#[tauri::command]
+fn load_device_links(window: tauri::WebviewWindow) -> Result<Vec<ss_server::device_links::Device>, String> {
+    require_access_admin(&window)?;
+    ss_server::device_links::load()
+}
+
+#[tauri::command]
+fn save_device_links(window: tauri::WebviewWindow, devices: Vec<ss_server::device_links::Device>) -> Result<(), String> {
+    require_access_admin(&window)?;
+    ss_server::device_links::save(devices)
+}
+
 /// 加载远程设备列表（配置目录 remotes.json）。桌面端持久化，跟着机器走。
 #[tauri::command]
 async fn load_remotes() -> Result<Vec<ss_core::RemoteDevice>, String> {
@@ -575,17 +587,29 @@ async fn resolve_device(
 
 /// SSH 注册表全量。
 #[tauri::command]
+fn ssh_profiles(window: tauri::WebviewWindow, alias: Option<String>) -> Result<serde_json::Value,String> {
+    require_access_admin(&window)?;
+    use ss_server::ssh::profile;
+    match alias {
+        Some(name)=>Ok(serde_json::json!(profile::resolve(&name)?)),
+        None=>Ok(serde_json::json!(profile::aliases()?)),
+    }
+}
+
+#[tauri::command]
 async fn ssh_list(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<ss_server::ssh::SshHostRecord>, String> {
-    Ok(ss_server::ssh::managed::summary(state.ssh.registry_snapshot()))
+    require_access_admin(&window)?;
+    Ok(ss_server::ssh::managed::desktop_summary(state.ssh.registry_snapshot()))
 }
 
 #[tauri::command]
 async fn ssh_login_probe(window: tauri::WebviewWindow, host: String, port: u16, legacy: bool) -> Result<String, String> {
     require_access_admin(&window)?;
     let record = ss_server::ssh::SshHostRecord {
-        host, port, allow_legacy_mac: legacy, id: String::new(), username: String::new(),
+        sudo: None, host, port, allow_legacy_mac: legacy, id: String::new(), username: String::new(),
         auth: ss_server::ssh::SshAuthRecord::Agent, endpoints: vec![], nickname: None,
     };
     let fp = ss_server::ssh::session::probe_key(&record).await?;
@@ -635,49 +659,6 @@ async fn credential_decide(
 ) -> Result<(), String> {
     require_access_admin(&window)?;
     ss_server::auth::decide(&state, &id, &decision)
-}
-
-#[tauri::command]
-fn copy_ssh_credential(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    host_id: String,
-    fingerprint: String,
-    target: String,
-    source: String,
-    name: String,
-) -> Result<(), String> {
-    require_access_admin(&window)?;
-    let r = state
-        .ssh
-        .registry_snapshot()
-        .into_iter()
-        .find(|r| r.id == host_id)
-        .ok_or("设备不存在")?;
-    if target != format!("{}@{}:{}", r.username, r.host, r.port) {
-        return Err("设备已变化".into());
-    }
-    ss_server::ssh::vault::copy_to_global(&r, &fingerprint, &source, name)
-}
-
-#[tauri::command]
-fn sudo_credential(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, host_id: String, action: String,
-    fingerprint: Option<String>, password: Option<String>, target: Option<String>) -> Result<serde_json::Value, String> {
-    require_access_admin(&window)?;
-    let r = state.ssh.registry_snapshot().into_iter().find(|r|r.id==host_id).ok_or("设备不存在")?;
-    let key = format!("{}@{}:{}",r.username,r.host,r.port);
-    let fp = ss_server::ssh::store::known_fingerprint(&r.host,r.port).ok_or("请先测试 SSH 连接并核验主机指纹")?;
-    if action != "status" {
-        if target.as_ref()!=Some(&key) || fingerprint.as_ref()!=Some(&fp){ return Err("设备已变化，请重新打开".into()) }
-        let value=match action.as_str(){
-            "save"=>Some(password.ok_or("缺少密码")?),
-            "delete"=>None,
-            _=>return Err("未知操作".into()),
-        };
-        ss_server::auth::revoke(&state,None);
-        ss_server::ssh::vault::set_sudo(&r,&fp,value)?;
-    }
-    Ok(serde_json::json!({"login":matches!(r.auth,ss_server::ssh::SshAuthRecord::Credential{..}),"configured":ss_server::ssh::vault::sudo_configured(&r),"target":key,"fingerprint":fp}))
 }
 
 /// SSH 注册表全量覆盖：先落盘（失败不动内存）再同步会话池，广播列表刷新。
@@ -1372,6 +1353,28 @@ fn run_gui() {
         })
         .setup(|app| {
             let state = create_state();
+            let mut notices = ss_server::auth::subscribe_notices(&state);
+            let desktop = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                use ss_server::auth::Notice;
+                use tauri_plugin_notification::NotificationExt;
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    let title = match notices.recv().await {
+                        Ok(Notice::ConfirmPassword) => "Agent 请求确认使用密码",
+                        Ok(Notice::ProvidePassword) => "Agent 需要你输入密码",
+                        Ok(Notice::ApproveSudo) => "Agent 请求授权 sudo 操作",
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    };
+                    if desktop.notification().builder().title(title)
+                        .body("请在 Serial Studio 主窗口核对请求并处理。")
+                        .show().is_err()
+                    {
+                        tracing::warn!("无法发送 Agent 授权通知");
+                    }
+                }
+            });
             let supervisor = Arc::new(ServiceSupervisor::new(state.clone()));
             let settings = ss_server::settings::load();
 
@@ -1458,6 +1461,8 @@ fn run_gui() {
             service_status,
             load_macros,
             save_macros,
+            load_device_links,
+            save_device_links,
             load_remotes,
             list_devices,
             device_disconnect,
@@ -1471,6 +1476,7 @@ fn run_gui() {
             close_port_stream,
             force_close_port,
             set_port_alias,
+            ssh_profiles,
             ssh_list,
             ssh_save,
             interactive_answer,
@@ -1478,8 +1484,6 @@ fn run_gui() {
             credential_requests,
             ssh_login_probe,
             credential_decide,
-            copy_ssh_credential,
-            sudo_credential,
             resolve_device,
             ssh_test,
             ssh_files,

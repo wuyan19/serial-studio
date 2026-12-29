@@ -9,6 +9,7 @@
 pub mod address;
 pub mod config;
 pub mod device;
+pub mod device_links;
 pub mod endpoint;
 pub mod libraries;
 pub mod port_groups;

@@ -711,7 +711,7 @@ export class RemoteTransport extends TransportEventBase implements Transport {
     await result; // 数据经 onSshHosts 已推;此处等回执防"发送即成功"的假完成
   }
   async sshSave(hosts: SshHost[]) {
-    if (hosts.some(h => h.auth.type === "password")) throw new Error("含密码的 SSH 设备请在本机主窗口管理");
+    if (hosts.some(h => h.sudo || !["key","agent"].includes(h.auth.type))) throw new Error("含密码的 SSH 设备请在本机主窗口管理");
     await this.send(JSON.stringify({ action: "ssh_save", hosts }));
     // 成功回执是 ssh_hosts(推送已更新订阅者);失败是 error 消息(经 onError)。
     // 此处不再等回执——save 后 UI 状态由前端持有,推送仅同步其它客户端。
@@ -980,13 +980,15 @@ export class LocalTransport extends TransportEventBase implements Transport {
     this.handlers.sshHosts.forEach((cb) => cb(hosts)); // 推送语义对齐 Remote
   }
   async sshSave(hosts: SshHost[]) {
-    const changed = hosts.find(h => h.auth.type === "password" && h.auth.password);
+    const changed = hosts.find(h => (h.auth.type === "password" && h.auth.password) ||
+      ((h.auth.type === "shared" || h.auth.type === "encrypted") && !h.auth.fingerprint) ||
+      (h.sudo && !h.sudo.fingerprint));
     let verified: string | undefined;
     if (changed) {
       verified = await tauriInvoke<string>("ssh_login_probe", {
         host: changed.host, port: changed.port, legacy: !!changed.allowLegacyMac,
       });
-      if (!window.confirm("请核对 SSH 主机指纹后再保存登录密码\n" +
+      if (!window.confirm("请核对 SSH 主机指纹后再关联凭据\n" +
           changed.username + "@" + changed.host + ":" + changed.port + "\n" + verified +
           "\n允许有端点访问权的客户端使用此登录。")) throw new Error("已取消凭据绑定");
     }

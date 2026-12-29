@@ -18,6 +18,13 @@ struct Fake {
 }
 impl server::Handler for Fake {
     type Error = russh::Error;
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: &russh::keys::PublicKey,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
     async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
         Ok(if password == self.login {
             Auth::Accept
@@ -117,34 +124,40 @@ async fn vault_migration_approval_and_echo_isolation() {
     let file = dir.join("ssh_hosts.json");
     std::fs::write(&file, serde_json::to_vec(&[&record]).unwrap()).unwrap();
     ssh::store::remember_fingerprint(&record.host, port, &fp).unwrap();
-    let state = ss_server::create_state();
-    let saved = state.ssh.registry_snapshot();
-    assert!(matches!(saved[0].auth, SshAuthRecord::Credential { .. }));
-    assert!(!format!("{record:?}").contains(&login));
-    let public = ssh::managed::summary(saved.clone());
-    assert!(!serde_json::to_string(&public).unwrap().contains(&login));
-    ssh::managed::save(&state.ssh, public.clone(), true, None).unwrap();
-    assert_eq!(saved, state.ssh.registry_snapshot());
-    assert!(ssh::managed::save(&state.ssh, saved.clone(), true, None).is_err());
-    assert!(ssh::managed::save(&state.ssh, vec![record.clone()], true, Some("wrong")).is_err());
-    assert_eq!(saved, state.ssh.registry_snapshot());
-    let mut copy = public.clone();
-    copy[0].username = "other".into();
-    assert!(ssh::managed::save(&state.ssh, copy, true, None).is_err());
-    assert!(ssh::managed::save(&state.ssh, public, false, None).is_err());
     assert!(ssh::vault::set_sudo(&record, "wrong", Some(sudo.clone())).is_err());
     ssh::vault::set_sudo(&record, &fp, Some(sudo.clone())).unwrap();
+    let state = ss_server::create_state();
+    let saved = state.ssh.registry_snapshot();
+    assert!(matches!(saved[0].auth, SshAuthRecord::Shared { .. }));
+    assert!(saved[0].sudo.is_some());
+    assert!(!format!("{record:?}").contains(&login));
     let global = ss_credentials::Registry::new(dir.clone());
-    assert!(global.list().unwrap().is_empty());
-    for source in ["login", "sudo"] {
-        assert!(ssh::vault::copy_to_global(&saved[0], "changed", source, source.into()).is_err());
-        ssh::vault::copy_to_global(&saved[0], &fp, source, source.into()).unwrap();
-        let row = global.list().unwrap().pop().unwrap();
-        assert!(row.require_confirmation);
-        let value = global.resolve(&row).unwrap().into_protected();
-        assert!(value.as_str() == if source == "login" { &login } else { &sudo });
-        global.delete(&row.id).unwrap();
+    let rows = global.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    let public = serde_json::to_string(&ssh::managed::summary(saved.clone())).unwrap();
+    assert!(!public.contains(&login) && !public.contains(&sudo));
+    for row in &rows {
+        assert!(!public.contains(&row.id));
+        assert!(global.resolve(row).is_err());
+        assert_eq!(row.purposes.len(), 1);
+        let edit = serde_json::from_value(json!({"action":"delete","id":row.id})).unwrap();
+        assert!(ss_server::interactive::manage(&state, edit).is_err());
     }
+    let visible = call(&state, "A", "credential_list", json!({})).await;
+    assert_eq!(visible["credentials"], json!([]));
+    ssh::managed::save(&state.ssh, saved.clone(), true, None).unwrap();
+    assert_eq!(saved, state.ssh.registry_snapshot());
+    assert!(ssh::managed::save(&state.ssh, saved.clone(), false, None).is_err());
+    assert!(ssh::managed::save(&state.ssh, vec![record.clone()], true, Some("wrong")).is_err());
+    let mut copy = saved.clone();
+    copy[0].username = "other".into();
+    assert!(ssh::managed::save(&state.ssh, copy, true, None).is_err());
+    assert_eq!(saved, state.ssh.registry_snapshot());
+    let mut wrong = saved.clone();
+    if let SshAuthRecord::Shared { credential_id, .. } = &mut wrong[0].auth {
+        *credential_id = saved[0].sudo.as_ref().unwrap().id.clone();
+    }
+    assert!(ssh::managed::save(&state.ssh, wrong, true, Some(&fp)).is_err());
     let args = json!({"port":"device::shell","action":"sudo_check"});
     let mut spoof = args.clone();
     spoof["token"] = json!("attacker");
@@ -182,11 +195,39 @@ async fn vault_migration_approval_and_echo_isolation() {
     let output = format!("{ui:?} {reply} {result}");
     for secret in [&login, &sudo] {
         assert!(!output.contains(secret));
-        for path in [&file, &dir.join("credential-audit.jsonl")] {
+        for path in [
+            &file,
+            &dir.join("credential-audit.jsonl"),
+            &dir.join("credentials.json"),
+        ] {
             assert!(!std::fs::read_to_string(path).unwrap().contains(secret));
         }
     }
     assert!(state.manager.list_open_ports().await.is_empty());
+    // One UUID may serve two explicitly granted purposes without changing MCP visibility.
+    let shared = rows
+        .iter()
+        .find(|r| r.purposes.contains(&ss_credentials::Purpose::Login))
+        .unwrap();
+    let edit = serde_json::from_value(
+        json!({"action":"save","id":shared.id,"name":shared.name,"purposes":["login","sudo"]}),
+    )
+    .unwrap();
+    ss_server::interactive::manage(&state, edit).unwrap();
+    let mut linked = saved.clone();
+    linked[0].sudo.as_mut().unwrap().id = shared.id.clone();
+    ssh::managed::save(&state.ssh, linked, true, Some(&fp)).unwrap();
+    assert_eq!(
+        ssh::managed::references(&state.ssh)
+            .iter()
+            .filter(|(id, _, _)| id == &shared.id)
+            .count(),
+        2
+    );
+    assert_eq!(
+        call(&state, "A", "credential_list", json!({})).await["credentials"],
+        json!([])
+    );
     let mut replacement = record.clone();
     let new_secret = Uuid::new_v4().to_string();
     replacement.auth = SshAuthRecord::Password {
@@ -212,9 +253,168 @@ async fn vault_migration_approval_and_echo_isolation() {
     ssh::store::remember_fingerprint(&record.host, port, &fp).unwrap();
     ssh::managed::save(&state.ssh, vec![], true, None).unwrap();
     assert!(!ssh::vault::sudo_configured(&record));
+    for row in global.list().unwrap() {
+        global.delete(&row.id).unwrap();
+    }
     assert_eq!(result["status"], "succeeded");
 }
 
+#[tokio::test]
+#[ignore = "requires an existing trusted endpoint and a local SSH Config alias"]
+async fn live_config_login() {
+    let _lock = TEST_LOCK.lock().await;
+    let name = std::env::var("SS_TEST_LOCAL_HOST").unwrap();
+    let alias = std::env::var("SS_TEST_ALIAS").unwrap();
+    let mut record = ssh::store::load()
+        .into_iter()
+        .find(|h| {
+            h.host == name
+                && matches!(
+                    h.auth,
+                    SshAuthRecord::Key { .. } | SshAuthRecord::Config { .. }
+                )
+        })
+        .expect("missing trusted key endpoint");
+    let fp = ssh::store::known_fingerprint(&record.host, record.port).expect("missing trusted pin");
+    assert!(ssh::profile::aliases().unwrap().contains(&alias));
+    ssh::profile::checked(&alias, &record)
+        .expect("SSH Config target differs from registered endpoint");
+    let dir = std::env::temp_dir().join(format!("ss-live-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("SERIAL_STUDIO_CONFIG_DIR", &dir);
+    record.id = Uuid::new_v4().to_string();
+    record.sudo = None;
+    ssh::store::remember_fingerprint(&record.host, record.port, &fp).unwrap();
+    for auth in [
+        match &record.auth {
+            SshAuthRecord::Key { .. } => record.auth.clone(),
+            _ => SshAuthRecord::Key {
+                key_path: std::env::home_dir()
+                    .unwrap()
+                    .join(".ssh/id_ed25519")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        },
+        SshAuthRecord::Auto {
+            keys: vec![],
+            identities_only: false,
+        },
+        SshAuthRecord::Config { alias },
+    ] {
+        record.auth = auth;
+        let label = ssh::auth_label_of(&record.auth);
+        let now = std::time::Instant::now();
+        if ssh::session::test_connection(record.clone()).await.is_err() {
+            panic!("trusted {label} login failed")
+        }
+        println!("verified {label} login {} ms", now.elapsed().as_millis());
+    }
+    let state = ss_server::create_state();
+    ssh::managed::save(&state.ssh, vec![record.clone()], true, None).unwrap();
+    let port = format!("{}::shell", record.id);
+    ss_server::remotes_store::save(&[serde_json::from_value(
+        json!({"id":"fixture","host":name,"port":18700}),
+    )
+    .unwrap()])
+    .unwrap();
+    let device = ss_server::device_links::Device {
+        id: Uuid::new_v4().to_string(),
+        name: "Eddie".into(),
+        primary_host: Some(name),
+        alternate_hosts: vec![],
+        members: vec![format!("ssh:{}", record.id), "service:fixture".into()],
+    };
+    let mut wrong = device.clone();
+    wrong.primary_host = Some("elsewhere.invalid".into());
+    assert!(ss_server::device_links::save(vec![wrong]).is_err());
+    ss_server::device_links::save(vec![device.clone()]).unwrap();
+    assert_eq!(ss_server::device_links::load().unwrap(), vec![device]);
+    for tool in ["port_open", "port_close"] {
+        if tool == "port_close" {
+            // Detaching the still-open connection must preserve the existing route.
+            ss_server::device_links::save(vec![]).unwrap();
+        }
+        let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":{"port":port}}});
+        let r = ss_server::mcp::handle_request_with(Some("live"), &msg.to_string(), &state)
+            .await
+            .unwrap();
+        assert!(r["result"]["isError"] != true && r["error"].is_null());
+        assert_eq!(
+            state.manager.list_open_ports().await.len(),
+            usize::from(tool == "port_open")
+        );
+    }
+    println!("MCP config endpoint opened and closed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn encrypted_identity_uses_only_key_passphrase() {
+    use russh::keys::{
+        ssh_key::{Algorithm, HashAlg, LineEnding},
+        PrivateKey,
+    };
+    use ss_credentials::{Purpose, Registry, SensitiveInput};
+    let _lock = TEST_LOCK.lock().await;
+    let dir = std::env::temp_dir().join(format!("ss-identity-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("SERIAL_STUDIO_CONFIG_DIR", &dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let config = Arc::new(server::Config {
+        keys: vec![key],
+        ..Default::default()
+    });
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let _ = server::run_stream(
+            config,
+            socket,
+            Fake {
+                login: String::new(),
+                sudo: String::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .await;
+    });
+    let key_path = dir.join("identity");
+    let pass = Uuid::new_v4().to_string();
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+        .unwrap()
+        .encrypt(&mut rand::rng(), pass.as_bytes())
+        .unwrap()
+        .write_openssh_file(&key_path, LineEnding::LF)
+        .unwrap();
+    let registry = Registry::new(dir.clone());
+    let secret = SensitiveInput::new(pass.clone()).unwrap();
+    let row = registry
+        .save_for(
+            None,
+            "test".into(),
+            String::new(),
+            true,
+            Some(&secret),
+            Some(vec![Purpose::KeyPassphrase]),
+        )
+        .unwrap();
+    let state = ss_server::create_state();
+    let host:SshHostRecord=serde_json::from_value(json!({"id":"lab","host":"127.0.0.1","port":port,"username":"demo","auth":{"type":"encrypted","keyPath":key_path,"credentialId":row.id}})).unwrap();
+    ssh::managed::save(&state.ssh, vec![host], true, Some(&fp)).unwrap();
+    let saved = state.ssh.registry_snapshot().remove(0);
+    let result = ssh::session::test_connection(saved).await;
+    let list = call(&state, "a", "credential_list", json!({})).await;
+    assert_eq!(list["credentials"], json!([]));
+    assert!(!std::fs::read_to_string(dir.join("ssh_hosts.json"))
+        .unwrap()
+        .contains(&pass));
+    registry.delete(&row.id).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.is_ok());
+}
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]

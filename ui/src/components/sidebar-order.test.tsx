@@ -120,6 +120,28 @@ describe("connection list drag ordering", () => {
     expect(props.onTriggerPort).not.toHaveBeenCalled(); expect(props.onSshAction).not.toHaveBeenCalled();
   });
 
+  it("groups only explicit device links, preserving live routes, search and shared groups", async () => {
+    await render({
+      links: [{ id: "machine", name: "Eddie", members: ["ssh:ssh", "service:a"] }],
+      remotes: [{ id: "a", host: "eddie-server.local", port: 18700 }],
+      portCollapsed: new Set(["device:machine"]),
+    });
+    expect(ids("devices")).toEqual(["device:machine", "b"]);
+    expect(ids(deviceScope("device:machine"))).toEqual([]);
+    await render({ query: "eddie" });
+    const scope = deviceScope("device:machine");
+    expect(ids(scope)).toEqual([...groups[0].ports.map(p => serialId(p.pid)), sshId]);
+    expect(item("devices", "device:machine").querySelector(".macro-group__count")?.textContent).toBe("4");
+    expect(container.querySelector(".connection-tree__children .port-group")).toBeNull();
+    await act(async () => item(scope, serialId("a::COM1")).querySelector<HTMLElement>(".port-item")!.click());
+    expect(props.onTriggerPort).toHaveBeenCalledWith("a::COM1");
+    await act(async () => item(scope, sshId).querySelector("button")!.click());
+    expect(props.onTriggerPort).toHaveBeenCalledWith("ssh::shell");
+    await render({ query: "", listView: "groups" });
+    expect(ids(groupScope("Work"))).toContain(sshId);
+    expect(ids(groupScope("Work"))).toContain(serialId("a::COM1"));
+  });
+
   it("shows each relayed SSH under the device that provides its route", async () => {
     const remoteA = { id: "a", host: "192.168.20.42", port: 18718 };
     const remoteB = { id: "b", host: "192.0.2.4", port: 18700 };
