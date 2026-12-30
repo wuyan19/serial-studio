@@ -95,6 +95,9 @@ pub(crate) async fn connect_device(
     let tcp = tokio::net::TcpStream::connect((host, port))
         .await
         .map_err(|e| e.to_string())?;
+    if let Err(error) = tcp.set_nodelay(true) {
+        tracing::warn!("WS TCP_NODELAY: {error}");
+    }
     let stream: Box<dyn DeviceSocket> = if secure {
         let config = tls_client_config()?;
         let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_owned())
@@ -199,7 +202,7 @@ pub(crate) enum PendingReply {
     Write {
         port: String,
         req: u64,
-        reply: std::sync::mpsc::Sender<io::Result<()>>,
+        reply: super::WriteReply,
     },
 }
 
@@ -216,6 +219,8 @@ pub(crate) struct DeviceInner {
     /// Weak 防 Arc 循环——manager 持本 client 的 Arc)。
     pub(crate) owner: std::sync::Weak<super::DeviceClientManager>,
     pub(crate) online: AtomicBool,
+    pub(crate) binary_write: AtomicBool,
+    pub(crate) numbered_replies: AtomicBool,
     /// 命令通道(writer 独占消费;断连期间的积压在新会话开始时被丢弃——陈旧
     /// Open/Write 重放会打开无人对账的端口/突发打到串口设备)。
     pub(crate) cmd_tx: tokio::sync::mpsc::UnboundedSender<DeviceCommand>,
@@ -265,6 +270,8 @@ impl DeviceClient {
                 self_id,
                 owner,
                 online: AtomicBool::new(false),
+                binary_write: AtomicBool::new(false),
+                numbered_replies: AtomicBool::new(false),
                 cmd_tx,
                 ports: Mutex::new(Vec::new()),
                 cached_ports: Mutex::new(Vec::new()),
@@ -436,7 +443,7 @@ impl DeviceClient {
                     let _ = reply.send(Err(reason.to_string()));
                 }
                 PendingReply::Write { reply, .. } => {
-                    let _ = reply.send(Err(io::Error::new(
+                    reply.send(Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
                         reason,
                     )));
@@ -544,7 +551,7 @@ impl DeviceClient {
         // 旧版对端应答无 instance_id(或全无应答)→ 放弃/超时,保持占位段名,
         // 行为与旧版对端完全一致(谓词结构判据兜底)。等待期间的先导消息
         // (hub 连接即推 Ports/Devices 快照)缓存重放,不丢。
-        let (peer_id, buffered) = match self.handshake_identity(&sink, &mut stream).await {
+        let (peer_id, binary_write, buffered) = match self.handshake_identity(&sink, &mut stream).await {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("设备 {} 握手失败: {}", self.inner.dev.id, e);
@@ -577,6 +584,8 @@ impl DeviceClient {
         // 自连(把本机地址注册为远程设备)是合法形态——环检测(段重复 + 语义判据)
         // 保证列表不增殖;open 镜像口路由回本机 manager,即本地口的远程视图,
         // 占有权语义照常(附加到同一端口)。
+        self.inner.numbered_replies.store(false, Ordering::Release);
+        self.inner.binary_write.store(binary_write, Ordering::Release);
         self.inner.online.store(true, Ordering::Relaxed);
         // 复位离线闩锁:本轮在线期间的断开要走"必发"沿;再次失败也重新广播
         self.inner.announced.store(false, Ordering::Relaxed);
@@ -601,7 +610,7 @@ impl DeviceClient {
                     let cmd = cmd_rx.lock().await.recv().await;
                     match cmd {
                         Some(cmd) => {
-                            if let Err(e) = handle_command(&sink, &inner, cmd).await {
+                            if let Err(e) = handle_command(&sink, &inner, cmd, binary_write).await {
                                 tracing::warn!("设备 {} 发送命令失败: {}", inner.dev.id, e);
                                 let _ = writer_dead_tx.send(());
                                 return;
@@ -686,7 +695,7 @@ impl DeviceClient {
         &self,
         sink: &Arc<tokio::sync::Mutex<WsSink>>,
         stream: &mut SplitStream<WsStream>,
-    ) -> Result<(Option<String>, Vec<Message>), String> {
+    ) -> Result<(Option<String>, bool, Vec<Message>), String> {
         sink_send_json(
             sink,
             &ClientMsg::Version {
@@ -704,14 +713,14 @@ impl DeviceClient {
                     "设备 {} 握手等 version 应答超时,放弃身份学习(保持占位段名)",
                     self.inner.dev.id
                 );
-                return Ok((None, buffered));
+                return Ok((None, false, buffered));
             }
             match tokio::time::timeout(remain, stream.next()).await {
-                Err(_) => return Ok((None, buffered)), // 超时:对端不支持,占位模式
+                Err(_) => return Ok((None, false, buffered)), // 超时:对端不支持,占位模式
                 Ok(Some(Ok(Message::Text(t)))) => {
                     match serde_json::from_str::<ServerMsg>(&t) {
-                        Ok(ServerMsg::Version { instance_id, .. }) => {
-                            return Ok((instance_id, buffered))
+                        Ok(ServerMsg::Version { instance_id, binary_write_v1, .. }) => {
+                            return Ok((instance_id, binary_write_v1, buffered))
                         }
                         _ => buffered.push(Message::Text(t)), // 先导消息,缓存重放
                     }
@@ -771,6 +780,9 @@ impl DeviceClient {
                 // 载荷携带解析后真名(旧版服务端无 resolved 字段 → 回退归一后的回显串,
                 // 即真名)
                 let wire = normalize_wire(&port);
+                if req.is_some() {
+                    self.inner.numbered_replies.store(true, Ordering::Release);
+                }
                 let payload = resolved.unwrap_or_else(|| wire.clone());
                 self.route_result(req, &wire, Ok(payload))
             }
@@ -914,7 +926,7 @@ impl DeviceClient {
         };
         if let Some(idx) = idx {
             if let PendingReply::Write { reply, .. } = pending.remove(idx) {
-                let _ = reply.send(result);
+                reply.send(result);
             }
         }
     }
@@ -934,7 +946,7 @@ impl DeviceClient {
         if let Some(idx) = idx {
             match pending.remove(idx) {
                 PendingReply::Write { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    reply.send(Ok(()));
                 }
                 PendingReply::Result { reply, .. } => {
                     // 载荷(解析后线名)对旧版 set_alias 无意义;open 不走此路径
@@ -959,7 +971,7 @@ impl DeviceClient {
         if let Some(idx) = idx {
             match pending.remove(idx) {
                 PendingReply::Write { reply, .. } => {
-                    let _ = reply.send(Err(err));
+                    reply.send(Err(err));
                 }
                 PendingReply::Result { reply, .. } => {
                     let _ = reply.send(Err(err.to_string()));
@@ -993,6 +1005,7 @@ async fn handle_command(
     sink: &Arc<tokio::sync::Mutex<WsSink>>,
     inner: &Arc<DeviceInner>,
     cmd: DeviceCommand,
+    binary_write: bool,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     match cmd {
         DeviceCommand::Open {
@@ -1016,14 +1029,26 @@ async fn handle_command(
             )
             .await
         }
-        DeviceCommand::Write { port, data, reply } => {
+        DeviceCommand::Write { port, data, reply, owner } => {
+            if reply.expired() || owner.upgrade().is_none_or(|io| io.is_closed()) {
+                reply.send(Err(io::ErrorKind::ConnectionAborted.into()));
+                return Ok(());
+            }
             let req = inner.next_req.fetch_add(1, Ordering::Relaxed);
-            inner.pending.lock().unwrap().push(PendingReply::Write {
-                port: port.clone(),
-                req,
-                reply,
-            });
-            // JSON 文本不能携带任意字节,二进制走 hex(线上约定,两端同步)
+            {
+                let mut pending = inner.pending.lock().unwrap();
+                pending.retain(|p| !matches!(p, PendingReply::Write { reply, .. } if reply.expired()));
+                pending.push(PendingReply::Write {
+                    port: port.clone(),
+                    req,
+                    reply,
+                });
+            }
+            if binary_write {
+                if let Some(frame) = crate::protocol::write_frame(&port, req, &data) {
+                    return sink_send(sink, Message::Binary(frame)).await;
+                }
+            }
             let msg = ClientMsg::Write {
                 port,
                 data: hex::encode(&data),
@@ -1068,7 +1093,14 @@ async fn sink_send_json(
     msg: &ClientMsg,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     let json = serde_json::to_string(msg).unwrap();
-    match tokio::time::timeout(SEND_TIMEOUT, sink.lock().await.send(Message::Text(json))).await {
+    sink_send(sink, Message::Text(json)).await
+}
+
+async fn sink_send(
+    sink: &Arc<tokio::sync::Mutex<WsSink>>,
+    message: Message,
+) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+    match tokio::time::timeout(SEND_TIMEOUT, async { sink.lock().await.send(message).await }).await {
         Ok(r) => r,
         Err(_) => Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed),
     }

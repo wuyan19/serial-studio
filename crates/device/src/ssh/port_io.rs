@@ -8,104 +8,16 @@
 //! read 返回非 TimedOut 错误 → port_task 走 Disconnect 路径 → drainer 标
 //! disconnected(占有权保留)→ reopen 重连(新连接)。USB 拔插模型映射网络断连。
 
-use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ss_core::{PortIo, SerialConfig};
 
 use super::SshCommand;
+pub(crate) use crate::inbound::SharedIo as SshSharedIo;
 
-/// 单个实例(一条 PTY channel)的共享状态。session(reader)与 SshPortIo(读写句柄)
-/// 各持一份 Arc——try_clone 的双句柄共享同一底层流。
-pub(crate) struct SshSharedIo {
-    inbound: Mutex<Inbound>,
-    cv: Condvar,
-    /// 读超时(取 SerialConfig.timeout_ms):无数据时 read 返回 TimedOut 续轮,
-    /// 与本地串口语义一致(port_task 读循环依赖)。
-    read_timeout: Duration,
-    /// 实例关闭通知已发标记:读写双句柄各 drop 一次,compare_exchange 裁决只发一次。
-    close_sent: AtomicBool,
-}
-
-struct Inbound {
-    buf: VecDeque<u8>,
-    closed: Option<io::Error>,
-    dropped: u64,
-}
-
-impl SshSharedIo {
-    pub(crate) fn new(read_timeout: Duration) -> Self {
-        Self {
-            inbound: Mutex::new(Inbound {
-                buf: VecDeque::new(),
-                closed: None,
-                dropped: 0,
-            }),
-            cv: Condvar::new(),
-            read_timeout,
-            close_sent: AtomicBool::new(false),
-        }
-    }
-
-    /// session reader 收到该实例的数据时调用(异步侧 → 阻塞读侧)。
-    pub(crate) fn push(&self, data: &[u8]) {
-        let mut inbound = self.inbound.lock().unwrap();
-        // 上限对齐 core RxBuffer:远端推快于本地消费时丢最旧,防无界增长(留痕)。
-        const MAX: usize = 65536;
-        if inbound.buf.len() + data.len() > MAX {
-            let overflow = (inbound.buf.len() + data.len()).saturating_sub(MAX);
-            let drop_n = overflow.min(inbound.buf.len());
-            if drop_n > 0 {
-                inbound.dropped += drop_n as u64;
-                tracing::warn!(
-                    "SSH 实例缓冲溢出,丢最旧 {} 字节(累计 {} 字节)——本地消费过慢",
-                    drop_n,
-                    inbound.dropped
-                );
-            }
-            inbound.buf.drain(..drop_n);
-        }
-        inbound.buf.extend(data.iter().copied());
-        drop(inbound);
-        self.cv.notify_one();
-    }
-
-    /// 实例结束(Eof/Close/断连):置 closed 唤醒所有等待的 read(Err → 断开路径)。
-    pub(crate) fn close_with_error(&self, err: io::Error) {
-        let mut inbound = self.inbound.lock().unwrap();
-        if inbound.closed.is_none() {
-            inbound.closed = Some(err);
-        }
-        drop(inbound);
-        self.cv.notify_all();
-    }
-
-    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut inbound = self.inbound.lock().unwrap();
-        loop {
-            if let Some(err) = &inbound.closed {
-                return Err(io::Error::new(err.kind(), err.to_string()));
-            }
-            if !inbound.buf.is_empty() {
-                let n = buf.len().min(inbound.buf.len());
-                for slot in buf.iter_mut().take(n) {
-                    *slot = inbound.buf.pop_front().unwrap();
-                }
-                return Ok(n);
-            }
-            let (guard, timeout) = self.cv.wait_timeout(inbound, self.read_timeout).unwrap();
-            inbound = guard;
-            if timeout.timed_out() && inbound.buf.is_empty() && inbound.closed.is_none() {
-                return Err(io::Error::from(io::ErrorKind::TimedOut));
-            }
-        }
-    }
-}
-
-/// SSH 实例的 PortIo 句柄。write 经命令通道发往 session 任务(与 open 同通道保序)。
 pub(crate) struct SshPortIo {
     shared: Arc<SshSharedIo>,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<SshCommand>,

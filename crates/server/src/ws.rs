@@ -1,10 +1,10 @@
 //! WebSocket 协议适配层:axum WS 会话 ↔ SerialManager/EventBus 的接线。
-//! 消息词典与编解码单一定义在 `crate::protocol`(勿在此另写副本);数据帧
-//! `[port_len:u8][port UTF-8][data]` 仅 server→client,上行写走 JSON write action。
 //!
 //! 会话与占有权：每条 WS 连接绑定一个 SessionId；open→acquire、close→release。
 //! 断连时 release_all 释放本会话持有的全部端口（末位口才拆毁），杜绝泄漏。
 //! 数据流：client 命令 → SerialManager；EventBus 事件 → 推给 client。
+
+mod commands;
 
 use crate::access_http::{self, Grant, SecureTransport};
 use crate::protocol::{data_frame, to_json, ClientMsg, OutFrame, ServerMsg};
@@ -102,8 +102,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     let (kick_tx, mut kicked_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     state.kickers.lock().unwrap().insert(session, kick_tx);
 
-    // 订阅原始事件流（A/B：暂时跳过合批层测延迟；MCP 不走此路，不受影响）
-    let mut event_rx = state.event_bus.subscribe();
+    let mut event_rx = state.event_bus.subscribe_batched();
 
     // 推送初始端口列表与设备在线快照
     {
@@ -162,7 +161,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
                         }
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(n, "WS 客户端消费滞后，事件已丢失");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -255,32 +256,21 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     });
 
     // 主循环：client 命令 + 输出发送
-    let mut commands = tokio::task::JoinSet::new();
+    let mut commands = commands::Commands::new(
+        state.clone(), grant.clone(), out_tx.clone(), session, show_locked,
+    );
     let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         if !grant.current(&state) { break; }
         tokio::select! {
             _ = access_changes.changed() => {},
             _ = expiry.tick() => {},
-            _ = commands.join_next(), if !commands.is_empty() => {},
-            msg = ws_rx.next() => {
+            ok = commands.advance(), if commands.busy() => {
+                if !ok { break; }
+            }
+            msg = ws_rx.next(), if commands.ready() => {
                 match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        // spawn 命令处理：避免 manager.write/acquire 等 await 阻塞 out_rx 消费，
-                        // 否则 out channel 积压 → event_task 阻塞 → EventBus lagged 丢回显（快速输入吞字）
-                        let state = state.clone();
-                        let out_tx = out_tx.clone();
-                        let grant = grant.clone();
-                        if commands.len() >= 64 { break; }
-                        commands.spawn(async move {
-                            handle_client_msg(&text, &state, &out_tx, session, &grant, show_locked).await;
-                        });
-                    }
-                    Some(Ok(Message::Binary(_))) => {
-                        let _ = out_tx
-                            .send(to_json(ServerMsg::Error { message: "仅支持文本消息".into(), port: None, req: None, ssh: None }))
-                            .await;
-                    }
+                    Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => commands.push(message),
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
                 }
@@ -437,7 +427,7 @@ async fn send_library_result(
 }
 
 async fn handle_client_msg(
-    text: &str,
+    msg: ClientMsg,
     state: &AppState,
     out_tx: &mpsc::Sender<OutFrame>,
     session: SessionId,
@@ -445,24 +435,9 @@ async fn handle_client_msg(
     show_locked: bool,
 ) {
     if !grant.current(state) { return; }
-    let msg: ClientMsg = match serde_json::from_str(text) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = out_tx
-                .send(to_json(ServerMsg::Error {
-                    message: format!("指令解析失败: {}", e),
-                    port: None,
-                    req: None,
-                    ssh: None,
-                }))
-                .await;
-            return;
-        }
-    };
-
     let port_request = match &msg {
         ClientMsg::Open { port, req, .. } | ClientMsg::Close { port, req }
-        | ClientMsg::Write { port, req, .. } | ClientMsg::SetAlias { port, req, .. } => Some((port, *req)),
+        | ClientMsg::SetAlias { port, req, .. } => Some((port, *req)),
         ClientMsg::Resize { port, .. } | ClientMsg::RunMacro { port, .. } => Some((port, None)),
         _ => None,
     };
@@ -690,69 +665,7 @@ async fn handle_client_msg(
                     .await;
             }
         },
-        ClientMsg::Write {
-            port,
-            data,
-            encoding,
-            req,
-        } => {
-            let bytes = match encoding.as_str() {
-                "hex" => match hex::decode(data.trim()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = out_tx
-                            .send(to_json(ServerMsg::Error {
-                                message: format!("hex 解码失败: {}", e),
-                                port: Some(port),
-                                req,
-                                ssh: None,
-                            }))
-                            .await;
-                        return;
-                    }
-                },
-                "text" => data.into_bytes(),
-                other => {
-                    let _ = out_tx
-                        .send(to_json(ServerMsg::Error {
-                            message: format!("不支持的编码: {}", other),
-                            port: Some(port),
-                            req,
-                            ssh: None,
-                        }))
-                        .await;
-                    return;
-                }
-            };
-            // 回执语义 = "已受理"(入队即回):设备客户端的写回执不再等远端 OS 写完
-            // (WAN RTT 会把宏/脚本的循环写从 µs 级拖到每条一个 RTT)。真实写结果
-            // 异步到达,失败经 Error 事件回报(req 回带,精确配对;此时写者的 pending
-            // 已结,仅留痕——失败罕见且断连有统一断开路径兜底)。
-            let _ = out_tx
-                .send(to_json(ServerMsg::Ok {
-                    message: format!("accepted {} bytes", bytes.len()),
-                    port: Some(port.clone()),
-                    req,
-                }))
-                .await;
-            let manager = state.manager.clone();
-            let out_tx2 = out_tx.clone();
-            let port_for_err = port.clone();
-                if let Err(e) = manager
-                    .write_canonical(canonical.unwrap_or_else(|| port_for_err.clone()), bytes::Bytes::from(bytes))
-                    .await
-                {
-                    tracing::warn!("端口 {} 异步写失败: {}", port_for_err, e);
-                    let _ = out_tx2
-                        .send(to_json(ServerMsg::Error {
-                            message: e.to_string(),
-                            port: Some(port_for_err),
-                            req,
-                            ssh: None,
-                        }))
-                        .await;
-                }
-        }
+        ClientMsg::Write { .. } => unreachable!(),
         ClientMsg::RunMacro {
             name,
             port,
@@ -1114,6 +1027,7 @@ async fn handle_client_msg(
                 .send(to_json(ServerMsg::Version {
                     version: env!("CARGO_PKG_VERSION").into(),
                     enable_scripting,
+                    binary_write_v1: true,
                     instance_id: req_id.map(|_| state.instance_id.to_string()),
                 }))
                 .await;

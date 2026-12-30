@@ -128,6 +128,7 @@ fn key_type_of(pk: &PublicKeyOrCertificate) -> String {
 
 fn client_config(record: &SshHostRecord) -> Arc<client::Config> {
     let mut config = client::Config {
+        nodelay: true,
         inactivity_timeout: None,
         ..Default::default()
     };

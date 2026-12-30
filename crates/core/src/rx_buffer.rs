@@ -27,12 +27,11 @@ impl RxBuffer {
     /// 追加数据（满则丢弃最旧）。port_task 读循环调用。
     pub fn push(&self, data: &[u8]) {
         let mut buf = self.buf.lock().unwrap();
-        for &b in data {
-            if buf.len() >= RX_BUFFER_MAX {
-                buf.pop_front();
-            }
-            buf.push_back(b);
-        }
+        let tail = &data[data.len().saturating_sub(RX_BUFFER_MAX)..];
+        let discard = (buf.len() + tail.len()).saturating_sub(RX_BUFFER_MAX);
+        buf.drain(..discard);
+        buf.extend(tail);
+        drop(buf);
         self.cvar.notify_one();
     }
 
@@ -184,6 +183,17 @@ mod tests {
         assert_eq!(b.peek(), b"hello");
         assert_eq!(b.drain(0), b"hello");
         assert!(b.peek().is_empty());
+    }
+
+    #[test]
+    fn retains_most_recent_bytes_across_wrap_and_oversized_push() {
+        let rx = RxBuffer::new();
+        let data: Vec<u8> = (0..RX_BUFFER_MAX + 97).map(|n| (n % 251) as u8).collect();
+        rx.push(&data[..RX_BUFFER_MAX]);
+        rx.push(&data[RX_BUFFER_MAX..]);
+        assert_eq!(rx.peek(), &data[97..]);
+        rx.push(&data);
+        assert_eq!(rx.drain(0), &data[97..]);
     }
 
     #[test]

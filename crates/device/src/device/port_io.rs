@@ -1,115 +1,20 @@
 //! 远端设备端口的 PortIo 实现:把"远端 ss 的 WS 通道"适配成 core 的字节流。
 //!
-//! 推→拉缓冲:DeviceClient 的 reader 把远端 Binary 帧 push 进 inbound(Condvar 唤醒),
-//! port_task 的读循环(5ms 匀化)从 read 弹出——对 core 而言与本地串口的阻塞读无差别。
-//!
 //! 断开语义(R2):设备连接断开时 DeviceClient 把全部 RemoteSharedIo 置 closed,
 //! read 返回非 TimedOut 错误 → port_task 读循环走 Disconnect 路径 → drainer 标
 //! disconnected(占有权保留)→ reopen 重新 acquire 重建。USB 拔插模型映射网络断连。
 
-use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
+use ss_core::port_io::WriteMode;
 use ss_core::{PortIo, SerialConfig};
 
-use super::DeviceCommand;
+use super::{DeviceCommand, WriteReply};
+pub(crate) use crate::inbound::SharedIo as RemoteSharedIo;
 
-/// 单个远端端口的共享状态:入站缓冲 + 关闭标记。DeviceClient(reader)与
-/// RemotePortIo(读写句柄)各持一份 Arc。
-pub(crate) struct RemoteSharedIo {
-    inbound: Mutex<Inbound>,
-    cv: Condvar,
-    /// 读超时(取 SerialConfig.timeout_ms):无数据时 read 按此返回 TimedOut,
-    /// 与本地串口的阻塞读语义一致(port_task 读循环依赖)。
-    read_timeout: Duration,
-    /// ClosePort 已发送标记:读写双句柄(try_clone 共享本 Arc)各 drop 一次,
-    /// 本标志保证关闭通知只发一次(compare_exchange 裁决)。
-    close_sent: AtomicBool,
-}
-
-struct Inbound {
-    buf: VecDeque<u8>,
-    closed: Option<io::Error>,
-    /// 溢出丢弃的累计字节数(留痕用)。
-    dropped: u64,
-}
-
-impl RemoteSharedIo {
-    pub(crate) fn new(read_timeout: Duration) -> Self {
-        Self {
-            inbound: Mutex::new(Inbound {
-                buf: VecDeque::new(),
-                closed: None,
-                dropped: 0,
-            }),
-            cv: Condvar::new(),
-            read_timeout,
-            close_sent: AtomicBool::new(false),
-        }
-    }
-
-    /// DeviceClient reader 收到该端口的数据帧时调用(异步侧 → 阻塞读侧)。
-    pub(crate) fn push(&self, data: &[u8]) {
-        let mut inbound = self.inbound.lock().unwrap();
-        // 上限对齐 core RxBuffer:远端推快于本地消费时丢最旧,防无界增长。
-        // 丢弃计数留痕——静默丢字节最危险(用户只见终端缺字),至少日志可查。
-        const MAX: usize = 65536;
-        if inbound.buf.len() + data.len() > MAX {
-            let overflow = (inbound.buf.len() + data.len()).saturating_sub(MAX);
-            let drop_n = overflow.min(inbound.buf.len());
-            if drop_n > 0 {
-                inbound.dropped += drop_n as u64;
-                tracing::warn!(
-                    "远端端口缓冲溢出,丢最旧 {} 字节(累计 {} 字节)——本地消费过慢",
-                    drop_n,
-                    inbound.dropped
-                );
-            }
-            inbound.buf.drain(..drop_n);
-        }
-        inbound.buf.extend(data.iter().copied());
-        drop(inbound);
-        self.cv.notify_one();
-    }
-
-    /// 设备连接断开:置 closed 并唤醒所有等待的 read(返回 Err → 断开路径)。
-    pub(crate) fn close_with_error(&self, err: io::Error) {
-        let mut inbound = self.inbound.lock().unwrap();
-        if inbound.closed.is_none() {
-            inbound.closed = Some(err);
-        }
-        drop(inbound);
-        self.cv.notify_all();
-    }
-
-    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut inbound = self.inbound.lock().unwrap();
-        loop {
-            if let Some(err) = &inbound.closed {
-                return Err(io::Error::new(err.kind(), err.to_string()));
-            }
-            if !inbound.buf.is_empty() {
-                let n = buf.len().min(inbound.buf.len());
-                for slot in buf.iter_mut().take(n) {
-                    *slot = inbound.buf.pop_front().unwrap();
-                }
-                return Ok(n);
-            }
-            // 空且未关:限时等待(远端推数据或断开会唤醒),超时返 TimedOut(读循环续轮)
-            let (guard, timeout) = self.cv.wait_timeout(inbound, self.read_timeout).unwrap();
-            inbound = guard;
-            if timeout.timed_out() && inbound.buf.is_empty() && inbound.closed.is_none() {
-                return Err(io::Error::from(io::ErrorKind::TimedOut));
-            }
-        }
-    }
-}
-
-/// 远端端口的 PortIo 句柄。write 经命令通道发往设备连接(单通道保序),
-/// 回执由 DeviceClient 的 reader 收到 Ok/Error 后路由回来。
 pub(crate) struct RemotePortIo {
     shared: Arc<RemoteSharedIo>,
     /// 设备命令通道(与 open 同一通道——写与开关天然保序,close 不走旁路)。
@@ -117,6 +22,7 @@ pub(crate) struct RemotePortIo {
     /// 设备共享态(Drop 时查同端口活条目用)。
     inner: std::sync::Arc<super::client::DeviceInner>,
     port: String,
+    mode: WriteMode,
 }
 
 impl RemotePortIo {
@@ -126,7 +32,15 @@ impl RemotePortIo {
         inner: std::sync::Arc<super::client::DeviceInner>,
         port: String,
     ) -> Self {
+        let mode = if inner.binary_write.load(Ordering::Acquire) {
+            WriteMode::Ordered
+        } else if inner.numbered_replies.load(Ordering::Acquire) {
+            WriteMode::RepeatedKeys
+        } else {
+            WriteMode::Serial
+        };
         Self {
+            mode,
             shared,
             cmd_tx,
             inner,
@@ -180,12 +94,12 @@ const WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(4);
 
 impl io::Write for RemotePortIo {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // hex 编码走 JSON write action(线上 JSON 文本不能携带任意字节)
         let (reply_tx, reply_rx) = std::sync::mpsc::channel::<io::Result<()>>();
         let cmd = DeviceCommand::Write {
             port: self.port.clone(),
             data: buf.to_vec(),
-            reply: reply_tx,
+            reply: WriteReply::Blocking(reply_tx),
+            owner: Arc::downgrade(&self.shared),
         };
         self.cmd_tx
             .send(cmd)
@@ -205,9 +119,28 @@ impl io::Write for RemotePortIo {
 }
 
 impl PortIo for RemotePortIo {
+    fn write_mode(&self) -> WriteMode {
+        self.mode
+    }
+
+    fn submit_write(&self, data: &[u8]) -> Option<tokio::sync::oneshot::Receiver<io::Result<()>>> {
+        if !self.mode.pipeline(data) {
+            return None;
+        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let _ = self.cmd_tx.send(DeviceCommand::Write {
+            port: self.port.clone(),
+            data: data.to_vec(),
+            reply: WriteReply::Async(reply),
+            owner: Arc::downgrade(&self.shared),
+        });
+        Some(rx)
+    }
+
     fn try_clone(&self) -> io::Result<Box<dyn PortIo>> {
         // 克隆共享同一 Arc 与命令通道:读句柄只读、写句柄只写,两句柄见同一底层流
         Ok(Box::new(RemotePortIo {
+            mode: self.mode,
             shared: Arc::clone(&self.shared),
             cmd_tx: self.cmd_tx.clone(),
             inner: std::sync::Arc::clone(&self.inner),
