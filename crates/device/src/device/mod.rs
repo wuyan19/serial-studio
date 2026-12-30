@@ -22,6 +22,24 @@ use tokio::sync::broadcast;
 use crate::protocol::DeviceStateView;
 use crate::PortView;
 
+pub(crate) enum WriteReply {
+    Blocking(std::sync::mpsc::Sender<std::io::Result<()>>),
+    Async(tokio::sync::oneshot::Sender<std::io::Result<()>>),
+}
+
+impl WriteReply {
+    fn send(self, result: std::io::Result<()>) {
+        match self {
+            Self::Blocking(tx) => { let _ = tx.send(result); }
+            Self::Async(tx) => { let _ = tx.send(result); }
+        }
+    }
+
+    fn expired(&self) -> bool {
+        matches!(self, Self::Async(tx) if tx.is_closed())
+    }
+}
+
 /// 设备命令(DeviceClient 的 writer 消费;与 open 同通道保序)。
 pub(crate) enum DeviceCommand {
     Open {
@@ -33,7 +51,8 @@ pub(crate) enum DeviceCommand {
     Write {
         port: String,
         data: Vec<u8>,
-        reply: std::sync::mpsc::Sender<std::io::Result<()>>,
+        reply: WriteReply,
+        owner: std::sync::Weak<port_io::RemoteSharedIo>,
     },
     ClosePort {
         port: String,

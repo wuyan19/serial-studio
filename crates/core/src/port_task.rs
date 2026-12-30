@@ -9,7 +9,7 @@
 
 use crate::error::SerialError;
 use crate::event_bus::{EventBus, SerialEvent};
-use crate::port_io::PortIo;
+use crate::port_io::{PortIo, WriteMode};
 use crate::rx_buffer::RxBuffer;
 use crate::types::{SerialConfig, SessionId};
 use bytes::Bytes;
@@ -43,6 +43,7 @@ pub struct PhysicalLayer {
     pub join_handle: JoinHandle<()>,
     pub abort_handle: AbortHandle,
     pub command_tx: mpsc::Sender<PortCommand>,
+    pub write_mode: WriteMode,
     /// 读线程退出旗标。teardown 的 abort 路径必须显式置位——run() 被 abort 时
     /// 收尾代码(skip),不置位则读线程永循环、端口句柄永不 Drop(远端端口的
     /// ClosePort 发不出 → 远端泄漏;本地口则 OS 句柄不释放)。
@@ -65,6 +66,14 @@ pub struct PortHandle {
     pub physical: Option<PhysicalLayer>,
 }
 
+struct StopReader(Arc<AtomicBool>);
+
+impl Drop for StopReader {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 // 8 参为端口任务管线的一次性装配,聚 struct 只为压参数量得不偿失
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -82,6 +91,7 @@ pub async fn run(
     tracing::info!("端口任务启动: {}", port_name);
 
     // 读/写分离：try_clone 复制一份给 write，两个独立 Mutex 不互斥。
+    let mode = port.write_mode();
     let write_port_raw = port.try_clone();
     let read_port = Arc::new(std::sync::Mutex::new(port));
     let write_port = match write_port_raw {
@@ -110,64 +120,77 @@ pub async fn run(
     let name_for_read = port_name.clone();
     let disconnect_tx_read = disconnect_tx.clone();
     let instance_read = instance;
-    let mut read_handle = tokio::task::spawn_blocking(move || {
-        loop {
-            if quit_read.load(Ordering::Relaxed) {
-                return;
+    let (wake_reader, wake) = std::sync::mpsc::sync_channel(1);
+    let _stop_reader = StopReader(quit.clone());
+    let shared_handle = Arc::ptr_eq(&read_port, &write_port);
+    let serial_writer = if mode == WriteMode::LocalSerial && !shared_handle {
+        let (tx, mut rx) = mpsc::channel::<PortCommand>(8);
+        let port = write_port.clone();
+        let wake = wake_reader.clone();
+        let stopped = quit.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            while let Some(PortCommand::Write(data, reply)) = rx.blocking_recv() {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                if reply.is_closed() {
+                    continue;
+                }
+                let result = port.lock().unwrap().write_all(&data)
+                    .map(|()| data.len())
+                    .map_err(|e| SerialError::WriteFailed(e.to_string()));
+                let _ = wake.try_send(());
+                let _ = reply.send(result);
             }
-            // 匀化节奏（借鉴 terminal-serial）：固定周期读，把细碎 read 攒成匀速小批，
-            // 降低 IPC 次数与抖动幅度，缓解 webview 架构下输入/输出双 IPC 抖动导致的
-            // “忽快忽慢”。代价：数据最多等一个周期(~5ms)才被读。
-            // 5ms ≈ 每帧(rAF 16ms)约 3 批；要更匀调大、要更低延迟调小。
-            std::thread::sleep(Duration::from_millis(5));
-            // 周期内 drain 到空:n < buf.len() 视为缓冲已尽(串口 read 语义),
-            // 满读(== buf.len())则连读——否则 5ms×1024B 封顶 ~205KB/s,
-            // 3M baud 设备会静默丢近半数据(OS 缓冲先溢出)。
-            let mut buf = [0u8; 1024];
-            loop {
-                let n = {
-                    let mut guard = match port_for_read.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    match guard.read(&mut buf) {
-                        Ok(n) => n,
-                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                            break; // 本周期无数据(或已读尽)
-                        }
-                        Err(e) => {
-                            event_bus_read.publish(SerialEvent::Error {
-                                port: name_for_read.clone(),
-                                message: format!("读取错误: {}", e),
-                            });
-                            // 设备断开:通知 manager drainer(标 disconnected + 发 PortDisconnected)。
-                            // spawn_blocking 内不能 .await,用 try_send 同步发;通道满(极端)丢则 warn 留痕
-                            if disconnect_tx_read
-                                .try_send(Disconnect {
-                                    port: name_for_read.clone(),
-                                    instance: instance_read,
-                                })
-                                .is_err()
-                            {
-                                tracing::warn!(
-                                    "端口 {} 断开通知被丢弃(drainer 通道满,可能留僵尸)",
-                                    name_for_read
-                                );
-                            }
-                            return;
-                        }
-                    }
-                };
-                if n > 0 {
-                    let data = buf[..n].to_vec();
-                    rx_buffer_read.push(&data);
+        });
+        Some((tx, writer))
+    } else {
+        None
+    };
+    let mut read_handle = tokio::task::spawn_blocking(move || {
+        let mut buf = [0u8; 16384];
+        let idle = Duration::from_millis(1);
+        while !quit_read.load(Ordering::Relaxed) {
+            let start = std::time::Instant::now();
+            let result = match port_for_read.lock() {
+                Ok(mut guard) => guard.read(&mut buf),
+                Err(_) => return,
+            };
+            match result {
+                Ok(0) => {
+                    let _ = wake.recv_timeout(idle);
+                }
+                Ok(n) => {
+                    rx_buffer_read.push(&buf[..n]);
                     event_bus_read.publish(SerialEvent::DataReceived {
                         port: name_for_read.clone(),
-                        data,
+                        data: buf[..n].to_vec(),
                     });
+                    if shared_handle {
+                        let _ = wake.recv_timeout(idle);
+                    }
                 }
-                if n < buf.len() {
-                    break; // 缓冲已尽,回到 5ms 匀化节奏
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    if shared_handle || start.elapsed() < idle {
+                        let _ = wake.recv_timeout(idle);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    event_bus_read.publish(SerialEvent::Error {
+                        port: name_for_read.clone(),
+                        message: format!("读取错误: {}", e),
+                    });
+                    if disconnect_tx_read
+                        .try_send(Disconnect {
+                            port: name_for_read.clone(),
+                            instance: instance_read,
+                        })
+                        .is_err()
+                    {
+                        tracing::warn!("端口 {} 断开通知被丢弃", name_for_read);
+                    }
+                    return;
                 }
             }
         }
@@ -178,17 +201,63 @@ pub async fn run(
     // 其 JoinHandle 完成经 select! 唤醒本循环,使 run() 能结束(否则只在 Close 命令退出,
     // 设备断开时端口变僵尸)。
     let mut close_response: Option<oneshot::Sender<()>> = None;
+    let mut receipts = tokio::task::JoinSet::new();
+    let mut in_flight = 0usize;
+    let mut repeating = Bytes::new();
+    let limit = if mode == WriteMode::RepeatedKeys { 8 } else { 32 };
     loop {
         tokio::select! {
-            cmd = command_rx.recv() => match cmd {
+            result = receipts.join_next(), if !receipts.is_empty() => {
+                match result {
+                    Some(Ok(len)) => in_flight -= len,
+                    _ => break,
+                }
+            }
+            cmd = command_rx.recv(), if receipts.len() < limit && in_flight < 256 * 1024 => match cmd {
                 Some(PortCommand::Write(data, response_tx)) => {
                     if response_tx.is_closed() {
                         continue;
                     }
+                    if let Some((writer, _)) = &serial_writer {
+                        if writer.send(PortCommand::Write(data, response_tx)).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if mode == WriteMode::RepeatedKeys && repeating != data {
+                        while receipts.join_next().await.is_some() {}
+                        in_flight = 0;
+                        if response_tx.is_closed() {
+                            continue;
+                        }
+                        repeating = if mode.pipeline(&data) { data.clone() } else { Bytes::new() };
+                    }
+                    let pending = if shared_handle || !mode.pipeline(&data) {
+                        None
+                    } else {
+                        write_port.lock().unwrap().submit_write(&data)
+                    };
+                    if let Some(receipt) = pending {
+                        let len = data.len();
+                        in_flight += len;
+                        receipts.spawn(async move {
+                            let response = match tokio::time::timeout(Duration::from_secs(4), receipt).await {
+                                Ok(Ok(Ok(()))) => Ok(len),
+                                Ok(Ok(Err(e))) => Err(SerialError::WriteFailed(e.to_string())),
+                                Ok(Err(_)) => Err(SerialError::WriteFailed("远端写入通道关闭".into())),
+                                Err(_) => Err(SerialError::WriteFailed("远端写回执超时".into())),
+                            };
+                            let _ = response_tx.send(response);
+                            len
+                        });
+                        continue;
+                    }
                     let port = Arc::clone(&write_port);
+                    let wake = wake_reader.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        let mut guard = port.lock().unwrap();
-                        guard.write_all(&data).map(|_| data.len())
+                        port.lock().unwrap().write_all(&data)?;
+                        let _ = wake.try_send(());
+                        Ok::<_, std::io::Error>(data.len())
                     })
                     .await;
                     let response = match result {
@@ -202,6 +271,7 @@ pub async fn run(
                     tracing::info!("关闭端口: {}", port_name);
                     // 不立即回 response：先让读线程退出、port 释放，否则 close 后立刻重开
                     // 会因读线程仍持有 handle 而端口占用打不开
+                    while receipts.join_next().await.is_some() {}
                     close_response = Some(response_tx);
                     break;
                 }
@@ -216,8 +286,16 @@ pub async fn run(
     // 但若读线程已自行退出(设备断开 → select! 命中 read_handle;或 command_rx None 路径下
     // 读线程已退),read_handle 已完成——再 await 会 panic(JoinHandle polled after completion)。
     // 故先 is_finished 判断:仅未完成时才 quit + 等。
+    if let Some((writer, handle)) = serial_writer {
+        if close_response.is_none() {
+            quit.store(true, Ordering::Release);
+        }
+        drop(writer);
+        let _ = handle.await;
+    }
     if !read_handle.is_finished() {
         quit.store(true, Ordering::Relaxed);
+        let _ = wake_reader.try_send(());
         let _ = tokio::time::timeout(Duration::from_millis(500), read_handle).await;
     }
 

@@ -184,6 +184,7 @@ impl ServiceSupervisor {
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
+            .tcp_nodelay(true)
             .with_graceful_shutdown(async {
                 let _ = ws_shutdown_rx.await;
             })

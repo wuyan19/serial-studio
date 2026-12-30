@@ -299,6 +299,12 @@ async fn plain_ws_rest_and_mcp_expose_only_unprotected_connections() {
         assert_eq!(error["port"], port);
         assert!(error["message"].as_str().unwrap().contains("需要授权"));
     }
+    let frame = ss_server::protocol::write_frame(PROTECTED_ALIAS, 99, b"test").unwrap();
+    legacy.send(Message::Binary(frame)).await.unwrap();
+    let error = receive(&mut legacy, "error").await;
+    assert_eq!(error["req"], 99);
+    assert_eq!(error["port"], PROTECTED_ALIAS);
+    assert!(error["message"].as_str().unwrap().contains("需要授权"));
     open(&mut legacy, PUBLIC, 6).await;
     assert_eq!(receive(&mut legacy, "acquired").await["req"], 6);
 

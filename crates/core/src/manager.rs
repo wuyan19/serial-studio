@@ -45,6 +45,21 @@ pub struct SerialManager {
     key_resolver: Option<KeyResolver>,
 }
 
+pub struct WriteReceipt {
+    response: oneshot::Receiver<Result<usize, SerialError>>,
+    pub pipelined: bool,
+}
+
+impl WriteReceipt {
+    pub async fn finish(self) -> Result<usize, SerialError> {
+        match tokio::time::timeout(Duration::from_secs(5), self.response).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(SerialError::WriteFailed("写响应通道关闭".into())),
+            Err(_) => Err(SerialError::WriteFailed("写超时".into())),
+        }
+    }
+}
+
 impl SerialManager {
     pub fn new(event_bus: Arc<EventBus>, opener: Arc<dyn PortOpener>) -> Self {
         let ports = Arc::new(Mutex::new(HashMap::<String, PortHandle>::new()));
@@ -270,6 +285,7 @@ impl SerialManager {
             (guard, result?)
         };
 
+        let write_mode = opened.write_mode();
         // A release or disconnect can still change the port while the opener is running.
         let result = {
             let mut ports = self.ports.lock().await;
@@ -307,6 +323,7 @@ impl SerialManager {
                         join_handle,
                         abort_handle,
                         command_tx,
+                        write_mode,
                         quit,
                     });
                     if was_new {
@@ -374,6 +391,7 @@ impl SerialManager {
                             join_handle,
                             abort_handle,
                             command_tx,
+                            write_mode,
                             quit,
                         }),
                     },
@@ -562,7 +580,11 @@ impl SerialManager {
     }
 
     pub async fn write_canonical(&self, port: String, data: Bytes) -> Result<usize, SerialError> {
-        let command_tx = {
+        self.enqueue_write_canonical(port, data).await?.finish().await
+    }
+
+    pub async fn enqueue_write_canonical(&self, port: String, data: Bytes) -> Result<WriteReceipt, SerialError> {
+        let (command_tx, pipelined) = {
             let ports = self.ports.lock().await;
             let handle = ports
                 .get(&port)
@@ -570,12 +592,8 @@ impl SerialManager {
             if handle.disconnected {
                 return Err(SerialError::Disconnected(port));
             }
-            handle
-                .physical
-                .as_ref()
-                .expect("connected 必有物理层")
-                .command_tx
-                .clone()
+            let physical = handle.physical.as_ref().expect("connected 必有物理层");
+            (physical.command_tx.clone(), physical.write_mode.pipeline(&data))
         };
 
         let (tx, rx) = oneshot::channel();
@@ -584,11 +602,7 @@ impl SerialManager {
             .await
             .map_err(|_| SerialError::NotOpen(port.clone()))?;
 
-        match tokio::time::timeout(Duration::from_secs(5), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(SerialError::WriteFailed("写响应通道关闭".into())),
-            Err(_) => Err(SerialError::WriteFailed("写超时".into())),
-        }
+        Ok(WriteReceipt { response: rx, pipelined })
     }
 
     /// 端口是否已打开。
@@ -862,7 +876,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 5);
-        // 读循环节奏 5ms/批,给一点余量
         let data = m.drain_buffer("COM7", 2000).await.unwrap();
         assert_eq!(data, b"hello".to_vec(), "回环数据应经 RxBuffer 流回");
         let _ = m.release_all(s).await;
@@ -900,6 +913,20 @@ mod tests {
             line_ending: LineEnding::LF,
             timeout_ms: 100,
         }
+    }
+
+    #[tokio::test]
+    async fn aborting_port_task_stops_reader_without_close() {
+        let manager = mgr();
+        let session = SessionId::next();
+        manager.acquire("COM7".into(), cfg(115200), session).await.unwrap();
+        manager.write("COM7".into(), Bytes::from_static(b"x")).await.unwrap();
+        let mut handle = manager.ports.lock().await.remove("COM7").unwrap();
+        let physical = handle.physical.take().unwrap();
+        physical.abort_handle.abort();
+        let _ = physical.join_handle.await;
+        let stopped = physical.quit.swap(true, Ordering::Relaxed);
+        assert!(stopped);
     }
 
     #[tokio::test]
