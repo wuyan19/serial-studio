@@ -5599,6 +5599,7 @@ dependencies = [
  "glob",
  "hex",
  "if-addrs",
+ "libc",
  "russh",
  "russh-sftp",
  "rustls-native-certs",
@@ -5614,6 +5615,7 @@ dependencies = [
  "tokio-tungstenite 0.21.0",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

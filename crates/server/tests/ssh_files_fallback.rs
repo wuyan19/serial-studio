@@ -208,6 +208,7 @@ async fn spawn(
     });
     (
         SshHostRecord {
+            mac: None,
             sudo: None,
             allow_legacy_mac: false,
             id: format!("fixture-{port}"),

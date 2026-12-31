@@ -344,6 +344,7 @@ mod tests {
         let (meta_tx, _) = broadcast::channel(16);
         let devices = Arc::new(DeviceClientManager::empty(meta_tx.clone(), "inst-self"));
         devices.update_registry(&[ss_core::RemoteDevice {
+            mac: None,
             secure_port: None,
             tls_only: false,
             verify_http: false,
@@ -447,6 +448,7 @@ mod tests {
         let (meta_tx, _) = broadcast::channel(16);
         let devices = Arc::new(DeviceClientManager::empty(meta_tx.clone(), "inst-self"));
         devices.update_registry(&[ss_core::RemoteDevice {
+            mac: None,
             secure_port: None,
             tls_only: false,
             verify_http: false,
@@ -482,6 +484,7 @@ mod tests {
         let (meta_tx, _) = broadcast::channel(16);
         let devices = Arc::new(DeviceClientManager::empty(meta_tx.clone(), "inst-self"));
         devices.update_registry(&[ss_core::RemoteDevice {
+            mac: None,
             secure_port: None,
             tls_only: false,
             verify_http: false,

@@ -9,7 +9,7 @@
 //! 经 `pub use` 重导出设备域模块——下游（tauri-app/topo-hub）零改动。
 
 // 设备域重导出（ss-device 的模块原路径在 ss-server 命名空间可见）
-pub use ss_device::{address, device, device_links, endpoint, port_groups, port_meta_store, protocol, remotes_store, ssh};
+pub use ss_device::{address, device, device_links, discovery, endpoint, port_groups, port_meta_store, protocol, remotes_store, ssh};
 pub use ss_device::{
     bare_name_of, endpoint_kind, instance_no, legacy_origin_view, local_device_view,
     passthrough_port_key, rewrite_remote_device, ssh_device_view, DeviceView, PortView,
@@ -139,12 +139,14 @@ pub fn create_state() -> AppState {
     let (meta_tx, _) = broadcast::channel(16);
     let (script_tx, _) = broadcast::channel(16);
     let instance_id: Arc<str> = settings::instance_id().into();
-    let devices = Arc::new(device::DeviceClientManager::from_registry(
-        meta_tx.clone(),
-        instance_id.to_string(),
-    ));
+    // 地址找回服务:SSH 与远程设备两个连接层共享同一实例(同一份扫描缓存与通知出口)
+    let recovery = discovery::Recovery::local();
+    let devices = Arc::new(
+        device::DeviceClientManager::from_registry(meta_tx.clone(), instance_id.to_string())
+            .with_recovery(recovery.clone()),
+    );
     devices.bind(std::sync::Arc::downgrade(&devices)); // self-weak:client 握手学习上报用
-    let ssh = Arc::new(ssh::SshManager::from_registry());
+    let ssh = Arc::new(ssh::SshManager::from_registry().with_recovery(recovery));
     let addresses = Arc::new(address::AddressResolver::new(
         Arc::clone(&devices),
         Arc::clone(&ssh),

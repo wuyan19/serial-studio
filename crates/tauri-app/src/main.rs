@@ -572,6 +572,97 @@ async fn set_port_alias(
 // ===== SSH 设备管理面（与 WS ssh_* action 同一数据面，本地 IPC 出口） =====
 
 #[tauri::command]
+async fn device_online_binding(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    ssh: bool,
+    host: String,
+    port: u16,
+) -> Result<ss_server::discovery::OnlineBinding, String> {
+    require_access_admin(&window)?;
+    let current = || async {
+        if ssh {
+            state.ssh.online_peer(&id, &host, port).await
+        } else {
+            state.devices.online_peer(&id, &host, port)
+        }
+    };
+    let peer = current().await.ok_or(if ssh {
+        "未找到当前目标的在线 SSH 会话，请先打开终端"
+    } else {
+        "远程服务未在线或地址已变化，请先连接"
+    })?;
+    let binding = tokio::task::spawn_blocking(move || peer.binding())
+        .await.map_err(|e| e.to_string())??;
+    if current().await != Some(peer) {
+        return Err("查询期间连接已断开或切换，请重试".into());
+    }
+    Ok(binding)
+}
+
+#[tauri::command]
+async fn device_neighbor_lookup(
+    window: tauri::WebviewWindow,
+    mac: Option<String>,
+    peer: Option<std::net::Ipv4Addr>,
+) -> Result<ss_server::discovery::Lookup, String> {
+    require_access_admin(&window)?;
+    tokio::task::spawn_blocking(move || ss_server::discovery::query(mac.as_deref(), peer))
+        .await.map_err(|e| e.to_string())?
+}
+
+/// 主动 ARP 扫描：进度经 IPC Channel 推给前端，结果只含绑定 MAC 的匹配项。
+/// 扫描本体阻塞（发探测 + 等应答约 10 秒），放 spawn_blocking；同时只允许一个扫描。
+#[tauri::command]
+async fn device_neighbor_scan(
+    window: tauri::WebviewWindow,
+    mac: String,
+    preview: Vec<ss_server::discovery::Scope>,
+    selected: usize,
+    on_progress: tauri::ipc::Channel<ss_server::discovery::Progress>,
+) -> Result<ss_server::discovery::Scan, String> {
+    require_access_admin(&window)?;
+    tokio::task::spawn_blocking(move || {
+        ss_server::discovery::scan(&mac, &preview, selected, &|progress| {
+            let _ = on_progress.send(progress);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 取消进行中的主动扫描（幂等；面板关闭、绑定或目标变化时调用）。
+#[tauri::command]
+fn device_neighbor_scan_cancel() {
+    ss_server::discovery::cancel_scan();
+}
+
+/// 主动扫描前展示的本机网络范围（哪些网段会被扫描、哪些被跳过及原因）。
+#[tauri::command]
+async fn device_scan_scope(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<ss_server::discovery::Scope>, String> {
+    require_access_admin(&window)?;
+    tokio::task::spawn_blocking(ss_server::discovery::scope)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// "连接一次"：下一次连接临时改拨用户在候选提示里选定的找回地址，不修改配置。
+#[tauri::command]
+async fn ssh_connect_once(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    host_id: String,
+    ip: std::net::Ipv4Addr,
+    origin: ss_server::discovery::Origin,
+) -> Result<(), String> {
+    require_access_admin(&window)?;
+    state.ssh.connect_once_for(&host_id, ip, origin)
+}
+
+#[tauri::command]
 async fn resolve_device(
     state: tauri::State<'_, AppState>,
     id: String,
@@ -582,7 +673,7 @@ async fn resolve_device(
     } else {
         state.devices.device_states().into_iter().find(|d| d.id == id).map(|d| d.host)
     }.ok_or_else(|| "设备不存在".to_owned())?;
-    ss_server::endpoint::resolved_ips(&host).await
+    ss_server::discovery::resolved_ips(&host).await
 }
 
 /// SSH 注册表全量。
@@ -609,6 +700,7 @@ async fn ssh_list(
 async fn ssh_login_probe(window: tauri::WebviewWindow, host: String, port: u16, legacy: bool) -> Result<String, String> {
     require_access_admin(&window)?;
     let record = ss_server::ssh::SshHostRecord {
+        mac: None,
         sudo: None, host, port, allow_legacy_mac: legacy, id: String::new(), username: String::new(),
         auth: ss_server::ssh::SshAuthRecord::Agent, endpoints: vec![], nickname: None,
     };
@@ -676,6 +768,35 @@ async fn ssh_save(
     Ok(())
 }
 
+/// 明确确认找回结果后更新一个 SSH 目标。前端不能传入任意新地址或指纹。
+#[tauri::command]
+async fn ssh_save_recovered(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    host_id: String,
+    token: String,
+) -> Result<(), String> {
+    require_access_admin(&window)?;
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        state.ssh.save_recovered(&host_id, &token)?;
+        ss_server::auth::revoke(&state, None);
+        let _ = state.meta_bus.send(());
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn ssh_test_draft(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    draft: ss_server::ssh::SshHostRecord,
+    verified: Option<String>,
+) -> Result<Option<String>, String> {
+    require_access_admin(&window)?;
+    ss_server::ssh::managed::test_draft(&state.ssh, draft, verified).await
+}
+
 /// Test without creating a terminal; keep classified errors for confirmation dialogs.
 #[tauri::command]
 async fn ssh_test(
@@ -688,7 +809,7 @@ async fn ssh_test(
         .into_iter()
         .find(|r| r.id == host_id)
         .ok_or_else(|| format!("未知 SSH 设备: {host_id}"))?;
-    match ss_server::ssh::session::test_connection(rec).await {
+    match state.ssh.test_connection(rec).await {
         Ok(()) => Ok((true, String::new(), None)),
         Err(e) => Ok((false, e.message(), Some(e))),
     }
@@ -1131,6 +1252,7 @@ fn spawn_event_emitter(
     script_bus: std::sync::Arc<tokio::sync::broadcast::Sender<()>>,
     devices: std::sync::Arc<ss_server::device::DeviceClientManager>,
     port_groups: std::sync::Arc<ss_server::port_groups::PortGroupsStore>,
+    recovery: ss_server::discovery::Recovery,
 ) {
     let app_groups = app.clone();
     let mut groups_rx = port_groups.subscribe();
@@ -1149,6 +1271,7 @@ fn spawn_event_emitter(
     let app_meta = app.clone(); // 第二个 spawn 用；下面的 async move 会 move 掉 app
     let app_script = app.clone(); // 第三个 spawn（script_bus）用
     let app_dev = app.clone(); // 第四个 spawn（device_bus）用
+    let app_address = app.clone(); // 地址找回通知 spawn 用
     let mut rx = event_bus.subscribe();
     tauri::async_runtime::spawn(async move {
         // 主事件流必须容忍 Lagged(broadcast 积压丢弃后 continue)——while-let-Ok 写法
@@ -1231,6 +1354,22 @@ fn spawn_event_emitter(
             match device_rx.recv().await {
                 Ok(_) => {
                     let _ = app_dev.emit("devices-changed", ());
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    // 地址找回通知 → 本地主窗口。绑定 MAC 的连接原地址不可达时,后端要么已自动
+    // 经新地址连上(used 有值),要么给出候选等待用户选择。只推桌面主窗口:候选的
+    // 核对与改址依赖本机邻居表,Web/远程窗口形态不涉及。
+    let mut address_rx = recovery.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match address_rx.recv().await {
+                Ok(notice) => {
+                    let _ = app_address.emit_to("main", "device-address", &notice);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1409,7 +1548,7 @@ fn run_gui() {
             tray::setup(app.handle());
 
             // 本地模式数据流：原始事件 → per-(window,port) channel 字节直传（A/B：跳过合批测延迟）
-            spawn_event_emitter(app.handle().clone(), state.event_bus.clone(), state.meta_bus.clone(), state.script_bus.clone(), state.devices.clone(), state.port_groups.clone());
+            spawn_event_emitter(app.handle().clone(), state.event_bus.clone(), state.meta_bus.clone(), state.script_bus.clone(), state.devices.clone(), state.port_groups.clone(), state.ssh.recovery().clone());
 
             // 启动初始服务（异步，不阻塞 setup）。成功/失败都 emit 给前端，
             // 失败时（端口被占用等）界面出持久横幅，避免“服务没起来用户不知道”。
@@ -1485,7 +1624,15 @@ fn run_gui() {
             ssh_login_probe,
             credential_decide,
             resolve_device,
+            device_online_binding,
+            device_neighbor_lookup,
+            device_scan_scope,
+            device_neighbor_scan,
+            device_neighbor_scan_cancel,
+            ssh_connect_once,
+            ssh_save_recovered,
             ssh_test,
+            ssh_test_draft,
             ssh_files,
             ssh_trust_host,
             ssh_next_instance,

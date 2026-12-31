@@ -212,6 +212,8 @@ pub struct PortInfo {
 /// id 即 devId，用于端口复合键。字段与前端 TS `RemoteDevice` 对齐。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteDevice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
     /// 稳定主键（UUID），作为 devId 用于端口复合键。
     pub id: String,
     pub host: String,

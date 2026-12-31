@@ -262,9 +262,14 @@ async fn execute_inner(
             .into_iter()
             .find(|r| r.id == host_id);
         let (connection, path) = if let Some(record) = record {
-            let ssh = super::session::connect_and_auth(&record)
-                .await
-                .map_err(|e| e.message())?;
+            let ssh = super::session::connect_and_auth(
+                &record,
+                ssh.recovery(),
+                ssh.dial(&record.id, crate::discovery::Origin::Files),
+                crate::discovery::Origin::Files,
+            )
+            .await
+            .map_err(|e| e.message())?;
             match open_sftp(&ssh).await {
                 Ok((sftp, posix_rename, path)) => (
                     Connection::Local {

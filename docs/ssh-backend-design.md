@@ -34,7 +34,7 @@ CompositeOpener (server/src/device/mod.rs)
 
 **Host key(确认制,三态)**:首连不自动信任——open 回执分类 `HostKeyUnknown{fingerprint,keyType}`,前端弹确认框(显示 SHA256 指纹+算法),用户「信任并连接」→ `ssh_trust_host` 动作(直连记录即断,不进会话池)→ 自动重开。已记录且匹配 → 放行。已记录但不匹配 → `HostKeyChanged{known,received,keyType}`,前端弹红色严重警告(对照 OpenSSH 的 REMOTE HOST IDENTIFICATION HAS CHANGED),确认后覆盖指纹并重连。错误分类经 `SerialError::OpenFailed.detail`(core 新增的机器可读 JSON 字段,serde 兼容)穿越 core,WS 回执 `Error.ssh` 字段下发。
 
-**认证**:密钥文件(`~` 展开)、SSH Agent(Windows=Pageant 管道,其余=SSH_AUTH_SOCK,逐身份尝试)、密码。Windows 凭据库保存密码，`ssh_hosts.json` 保存引用（见安全边界）。
+**认证**:密钥文件(`~` 展开)、SSH Agent(Windows=Pageant 管道,其余=SSH_AUTH_SOCK,逐身份尝试)、密码。系统凭据库保存密码（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service），`ssh_hosts.json` 保存引用（见安全边界）。
 
 ## 线协议新增(WS JSON,与 ui/transport.ts 对侧同步)
 
@@ -50,7 +50,7 @@ open/write/close 复用既有 `open`/`write`/`close` action——SSH 实例对 m
 
 ## 安全边界
 
-- Windows 工作台 SSH 密码已迁移到系统凭据库，详见[凭据代用说明](agent-credentials.md)。
+- 工作台 SSH 密码保存在系统凭据库（各桌面平台接对应系统密钥库），详见[凭据代用说明](agent-credentials.md)。
 - 凭据不进日志:tracing 只记设备 id/host/错误信息,不记密码与密钥内容。
 - ss-server WS 默认无认证——能连上服务的人可用已存凭据开 shell,与现有串口面暴露程度一致,release note 需写明;服务访问口令是独立课题。
 - TOFU 拒绝不带交互重置:需人工删 `ssh_known_hosts.json` 条目(v1)。

@@ -79,6 +79,8 @@ pub struct SudoRef {
 /// 一台 SSH 设备（注册表条目）。id 即复合键首段（devId）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SshHostRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
     pub id: String,
     pub host: String,
     pub port: u16,
@@ -156,13 +158,52 @@ pub(super) fn validate_file() -> Result<(), String> {
 pub fn save(list: &[SshHostRecord]) -> Result<(), String> {
     let _g = LOCK.lock().expect("ssh store lock poisoned");
     let dir = crate::config::config_dir().ok_or("无法定位配置目录")?;
-    let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!(".ssh-{}.tmp", uuid::Uuid::new_v4()));
-    let result = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, hosts_file(&dir)));
+    write_json(&hosts_file(&dir), list)
+}
+
+fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    let tmp = path.with_file_name(format!(".ssh-{}.tmp", uuid::Uuid::new_v4()));
+    let result = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
     }
-    result.map_err(|e| format!("写入 ssh_hosts.json 失败: {e}"))
+    result.map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+}
+
+/// 在同一把存储锁内核验旧、新地址。只在用户确认后登记本次核验过的指纹。
+pub(super) fn save_recovered(old: &SshHostRecord, fp: &str, new_host: &str) -> Result<(), String> {
+    let _g = LOCK.lock().unwrap();
+    let dir = crate::config::config_dir().ok_or("无法定位配置目录")?;
+    let hosts = hosts_file(&dir);
+    let known = known_file(&dir);
+    let read = |path: &Path| std::fs::read(path).map_err(|e| format!("无法读取 {}: {e}", path.display()));
+    let mut disk: Vec<SshHostRecord> = serde_json::from_slice(&read(&hosts)?).map_err(|_| "SSH 注册表损坏")?;
+    if disk.iter().any(|r| r.id != old.id && r.host == new_host && r.port == old.port && r.username == old.username) {
+        return Err("磁盘上已存在相同 SSH 连接".into());
+    }
+    let current = disk.iter_mut().find(|r| r.id == old.id).ok_or("SSH 连接已删除")?;
+    if ensure_default_endpoints(current.clone()) != *old {
+        return Err("磁盘上的 SSH 配置已变化，请重新加载".into());
+    }
+    current.host = new_host.to_owned();
+    let mut pins: HashMap<String, String> = serde_json::from_slice(&read(&known)?).map_err(|_| "SSH 指纹表损坏")?;
+    if pins.get(&known_host_key(&old.host, old.port)).map(String::as_str) != Some(fp) {
+        return Err("原地址的主机指纹已变化，未保存".into());
+    }
+    let key = known_host_key(new_host, old.port);
+    if let Some(existing) = pins.get(&key) {
+        if existing != fp { return Err("新 IP 已登记其他主机指纹，未修改配置".into()); }
+        return write_json(&hosts, &disk);
+    }
+    pins.insert(key.clone(), fp.into());
+    write_json(&known, &pins)?;
+    if let Err(error) = write_json(&hosts, &disk) {
+        pins.remove(&key);
+        write_json(&known, &pins).map_err(|e| format!("{error}；撤销新地址指纹失败：{e}"))?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// 已信任的服务器指纹表：`host:port` → `SHA256:...`（TOFU，见 session.rs）。
@@ -241,6 +282,7 @@ mod tests {
 
     fn rec(id: &str, host: &str, auth: SshAuthRecord) -> SshHostRecord {
         SshHostRecord {
+            mac: None,
             sudo: None,
             allow_legacy_mac: false,
             id: id.into(),
@@ -267,6 +309,18 @@ mod tests {
         assert_eq!(r.endpoints[0].alias.as_deref(), Some("控制台"));
         let back = serde_json::to_string(&r).unwrap();
         assert!(back.contains("\"keyPath\""), "序列化保持 camelCase: {back}");
+    }
+
+    #[test]
+    fn discovery_binding_is_desktop_only() {
+        let mut record = rec("test", "node.local", SshAuthRecord::Agent);
+        assert!(serde_json::to_value(&record).unwrap().get("mac").is_none());
+        record.mac = Some("02:00:00:00:00:11".into());
+        let saved: SshHostRecord =
+            serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+        let desktop = crate::ssh::managed::desktop_summary(vec![saved.clone()]);
+        assert_eq!(desktop[0].mac, record.mac);
+        assert!(crate::ssh::managed::summary(vec![saved])[0].mac.is_none());
     }
 
     #[test]

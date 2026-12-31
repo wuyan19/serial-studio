@@ -250,6 +250,7 @@ async fn remote(state: &AppState, remote: &AppState, dir: &std::path::Path) {
         }
     });
     state.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         id: "relay".into(),
         host: "127.0.0.1".into(),
         port,
@@ -525,6 +526,7 @@ async fn global_credentials_local_remote_ssh_matrix() {
         let _ = axum::serve(listener, ss_server::create_router(plain)).await;
     });
     hub.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         id: "legacy".into(),
         host: "127.0.0.1".into(),
         port,

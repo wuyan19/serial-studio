@@ -131,6 +131,7 @@ fn server_config() -> server::Config {
 
 fn record(id: &str, host: &str, port: u16) -> SshHostRecord {
     SshHostRecord {
+        mac: None,
         sudo: None,
         allow_legacy_mac: false,
         id: id.into(),
@@ -147,6 +148,11 @@ fn record(id: &str, host: &str, port: u16) -> SshHostRecord {
             alias: None,
         }],
     }
+}
+
+/// 未注入模拟发现结果时的找回服务（读本机真实邻居表）。
+fn local_recovery() -> ss_server::discovery::Recovery {
+    ss_server::discovery::Recovery::local()
 }
 
 /// 读 PortIo 直到收集满 want 字节或超时（TimedOut 续轮——与 port_task 读循环同纪律）。
@@ -204,7 +210,7 @@ async fn sha1_only_server_requires_per_host_compatibility() {
     let (host, port, server) = spawn_echo_ssh_server_with_config(config).await;
     let mut device = record("legacy-mac", &host, port);
 
-    let error = ssh::session::test_connection(device.clone())
+    let error = ssh::session::test_connection(device.clone(), &local_recovery())
         .await
         .unwrap_err();
     assert!(error.message().contains("No common Mac algorithm"));
@@ -212,13 +218,13 @@ async fn sha1_only_server_requires_per_host_compatibility() {
 
     device.allow_legacy_mac = true;
     assert!(matches!(
-        ssh::session::test_connection(device.clone()).await,
+        ssh::session::test_connection(device.clone(), &local_recovery()).await,
         Err(SshOpenError::HostKeyUnknown { .. })
     ));
     let manager = Arc::new(SshManager::empty());
     manager.update_registry(vec![device.clone()]);
     trust(&manager, &device.id).await;
-    ssh::session::test_connection(device).await.unwrap();
+    ssh::session::test_connection(device, &local_recovery()).await.unwrap();
     let echoed = tokio::task::spawn_blocking(move || {
         let mut io = manager
             .open_blocking("legacy-mac", "shell", &SerialConfig::default())
@@ -334,6 +340,11 @@ async fn update_registry_kills_changed_session() {
     .unwrap()
     .expect("open 失败");
 
+    // 仅保存 MAC 不应关闭当前终端，下面的回显仍走同一个 channel。
+    let mut saved = mgr.registry_snapshot();
+    saved[0].mac = Some(MAC.into());
+    mgr.update_registry(saved);
+    assert!(mgr.online_peer("sshdev3", &host1, port1).await.is_some());
     let m = Arc::clone(&mgr);
     let (echoed, drop_err) = tokio::task::spawn_blocking(move || {
         io.write_all(b"ping-old\n").unwrap();
@@ -761,6 +772,7 @@ async fn ssh_nickname_resolves_in_addressing() {
     ));
     let ssh = Arc::new(SshManager::empty());
     ssh.update_registry(vec![SshHostRecord {
+        mac: None,
         sudo: None,
         allow_legacy_mac: false,
         id: "uuid-ssh-1".into(),
@@ -1081,4 +1093,327 @@ async fn ws_resolves_registered_ssh_hosts_only() {
         assert!(ips.iter().all(|ip| ip == "127.0.0.1" || ip == "::1"));
     }
     ws.close(None).await.unwrap();
+}
+
+// ===== 地址找回（绑定 MAC 的 SSH 连接）=====
+//
+// 用模拟发现结果驱动：配置地址 127.0.0.2 上没有任何服务（回环段内未被监听的地址，
+// 连接即被拒绝），绑定 MAC 的"新地址"指向测试自己起的回显服务器或监听桩。
+// 不碰真实邻居表，也不向局域网发任何包。
+
+#[path = "common/discovery.rs"]
+mod discovery;
+use discovery::{candidate, discovered, recovery, Discovered, MAC};
+use ss_core::SerialError;
+use ss_server::discovery::Kind;
+use std::net::Ipv4Addr;
+use std::sync::atomic::Ordering;
+use tokio::net::TcpListener;
+
+const MOVED: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+fn bound(id: &str, port: u16) -> SshHostRecord {
+    let mut device = record(id, &MOVED.to_string(), port);
+    device.mac = Some(MAC.into());
+    device
+}
+
+fn manager(discovered: &Arc<Discovered>) -> Arc<SshManager> {
+    Arc::new(SshManager::empty().with_recovery(recovery(discovered)))
+}
+
+/// 一把与任何测试服务器都无关的指纹（"换址前"登记的信任记录）。
+fn spare_fingerprint() -> String {
+    use russh::keys::ssh_key::HashAlg;
+    russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::ssh_key::Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string()
+}
+
+/// 打开一个实例；失败时解码出结构化错误。
+async fn open(mgr: &Arc<SshManager>, host_id: &str) -> Result<Box<dyn PortIo>, ssh::SshOpenError> {
+    let (mgr, id) = (Arc::clone(mgr), host_id.to_owned());
+    tokio::task::spawn_blocking(move || mgr.open_blocking(&id, "shell", &SerialConfig::default()))
+        .await
+        .unwrap()
+        .map_err(|e| match e {
+            SerialError::OpenFailed { detail, .. } => detail
+                .as_deref()
+                .and_then(ssh::SshOpenError::from_detail)
+                .unwrap_or_else(|| ssh::SshOpenError::into_freeform("未分类的打开失败".to_owned())),
+            other => ssh::SshOpenError::into_freeform(format!("{other:?}")),
+        })
+}
+
+/// 打开实例并做一次回显往返。PortIo 是阻塞接口,读写都必须在 spawn_blocking 里
+/// (直接调会冻结 current_thread 测试运行时,写回执永不到达)。
+async fn roundtrip(mgr: &Arc<SshManager>, host_id: &str, line: &'static [u8]) {
+    let (mgr, id) = (Arc::clone(mgr), host_id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut io = mgr
+            .open_blocking(&id, "shell", &SerialConfig::default())
+            .expect("应连上");
+        io.write_all(line).unwrap();
+        assert_eq!(read_until(&mut io, line.len(), Duration::from_secs(5)), line);
+    })
+    .await
+    .unwrap();
+}
+
+/// 绊线：候选地址上的监听桩。若有人向该地址拨号，这里能 accept 到连接。
+async fn tripwire(address: Ipv4Addr, port: u16) -> TcpListener {
+    TcpListener::bind((address, port)).await.unwrap()
+}
+
+/// 断言绊线在一段足够回环拨号到达的时间内没有收到连接。
+async fn assert_silent(listener: &TcpListener, what: &str) {
+    if let Ok(Ok((stream, _))) = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await {
+        panic!("{what}：不应拨号，却收到来自 {} 的连接", stream.peer_addr().unwrap());
+    }
+}
+
+/// DHCP 换址后的主路径：配置地址拨号失败 → 唯一新候选自动试一次。候选只替换拨号
+/// IP——主机密钥仍按**原** host:port 的信任记录核验；配置不被改写，候选地址名下也
+/// 不会多出信任记录。
+#[tokio::test]
+async fn bound_mac_recovers_unique_candidate_via_original_trust_record() {
+    ensure_test_config_dir();
+    let (host, port, server) = spawn_echo_ssh_server_abortable().await;
+    let fp = ssh::session::probe_key(&record("probe", &host, port)).await.unwrap();
+    // 信任记录登记在"换址前"的配置地址名下；候选地址 127.0.0.1 名下没有记录
+    ssh::store::remember_fingerprint(&MOVED.to_string(), port, &fp).unwrap();
+    let found = discovered(&[candidate(1)]);
+    let mgr = manager(&found);
+    mgr.update_registry(vec![bound("moved", port)]);
+    let mut notices = mgr.recovery().subscribe();
+
+    assert!(mgr.online_peer("moved", "127.0.0.2", port).await.is_none());
+    roundtrip(&mgr, "moved", b"recovered\n").await;
+    let peer = mgr.online_peer("moved", "127.0.0.2", port).await.unwrap();
+    assert_eq!(peer.remote().ip(), Ipv4Addr::LOCALHOST);
+    assert!(mgr.online_peer("moved", "different", port).await.is_none());
+
+    let notice = notices.try_recv().unwrap();
+    assert_eq!(notice.kind, Kind::Ssh);
+    assert_eq!(notice.used, Some(Ipv4Addr::new(127, 0, 0, 1)));
+    assert!(notice.candidates.is_empty());
+    assert_eq!((notice.id.as_str(), notice.host.as_str()), ("moved", "127.0.0.2"));
+    // 失败摘要指向原目标（具体错误文本因系统而异，不逐字比对）
+    assert!(notice.reason.starts_with(&format!("连接 127.0.0.2:{port}")), "{}", notice.reason);
+    assert!(found.lookups.load(Ordering::SeqCst) >= 1);
+    assert_eq!(mgr.registry_snapshot()[0].host, "127.0.0.2", "配置的 host 不被覆盖");
+    assert!(ssh::store::known_fingerprint(&host, port).is_none(), "不为候选地址复制指纹");
+    assert_eq!(
+        ssh::store::known_fingerprint(&MOVED.to_string(), port).as_deref(),
+        Some(fp.as_str()),
+        "原目标的信任记录保持不变"
+    );
+    server.abort();
+}
+
+/// 多个候选：不轮流试连。保留原错误，把候选交给用户选择，两个候选都不拨号。
+#[tokio::test]
+async fn several_candidates_are_offered_but_never_dialed() {
+    ensure_test_config_dir();
+    let first = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0)).await.unwrap();
+    let port = first.local_addr().unwrap().port();
+    let second = tripwire(Ipv4Addr::new(127, 0, 0, 4), port).await;
+    ssh::store::remember_fingerprint(&MOVED.to_string(), port, &spare_fingerprint()).unwrap();
+    let mgr = manager(&discovered(&[candidate(3), candidate(4)]));
+    mgr.update_registry(vec![bound("moved", port)]);
+    let mut notices = mgr.recovery().subscribe();
+
+    let error = open(&mgr, "moved").await.err().expect("不应自动选择");
+    match &error {
+        ssh::SshOpenError::Other { message } => assert!(message.contains("127.0.0.2"), "保留原错误: {message}"),
+        other => panic!("应保留原目标的拨号错误，得到 {other:?}"),
+    }
+    let notice = notices.try_recv().unwrap();
+    assert_eq!(notice.candidates, vec![candidate(3), candidate(4)]);
+    assert!(notice.used.is_none() && notice.host == "127.0.0.2");
+    assert_silent(&first, "多候选").await;
+    assert_silent(&second, "多候选").await;
+}
+
+/// 原目标还没有信任记录时无法验证身份：唯一候选也不自动尝试，只提示。
+#[tokio::test]
+async fn candidate_is_not_dialed_without_trust_record_for_original_target() {
+    ensure_test_config_dir();
+    let guard = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0)).await.unwrap();
+    let port = guard.local_addr().unwrap().port();
+    let mgr = manager(&discovered(&[candidate(3)]));
+    mgr.update_registry(vec![bound("untrusted", port)]);
+    let mut notices = mgr.recovery().subscribe();
+
+    let error = open(&mgr, "untrusted").await.err().expect("无法验证身份时不得连接");
+    assert!(matches!(error, ssh::SshOpenError::Other { .. }), "未曾连上任何主机: {error:?}");
+    let notice = notices.try_recv().unwrap();
+    assert_eq!(notice.candidates, vec![candidate(3)]);
+    assert_silent(&guard, "原目标无信任记录").await;
+    assert!(ssh::store::known_fingerprint(&MOVED.to_string(), port).is_none());
+}
+
+/// 候选地址上的主机密钥与原目标的信任记录不符：停止。不按 HostKeyChanged 上报——
+/// 那会让前端弹出"仍要信任"，把陌生主机的指纹写到原主机名下。
+#[tokio::test]
+async fn candidate_with_different_host_key_stops_without_trust_prompt() {
+    ensure_test_config_dir();
+    let (host, port, server) = spawn_echo_ssh_server_abortable().await;
+    let trusted = spare_fingerprint();
+    ssh::store::remember_fingerprint(&MOVED.to_string(), port, &trusted).unwrap();
+    let mgr = manager(&discovered(&[candidate(1)]));
+    mgr.update_registry(vec![bound("moved", port)]);
+    let mut notices = mgr.recovery().subscribe();
+
+    let error = open(&mgr, "moved").await.err().expect("密钥不符必须停止");
+    match &error {
+        ssh::SshOpenError::Other { message } => assert!(message.contains("主机密钥核验未通过"), "{message}"),
+        other => panic!("不得以指纹确认类错误上报: {other:?}"),
+    }
+    assert!(notices.try_recv().is_err(), "不提示用户信任找回地址");
+    assert_eq!(ssh::store::known_fingerprint(&MOVED.to_string(), port).as_deref(), Some(trusted.as_str()));
+    assert!(ssh::store::known_fingerprint(&host, port).is_none());
+    server.abort();
+}
+
+/// 候选身份核实后认证失败：与原流程一致地上报 AuthFailed（前端走重输密码闭环），
+/// 不换址、不弹指纹。
+#[tokio::test]
+async fn auth_failure_on_verified_candidate_keeps_typed_error() {
+    ensure_test_config_dir();
+    let (host, port, server) = spawn_echo_ssh_server_abortable().await;
+    let fp = ssh::session::probe_key(&record("probe", &host, port)).await.unwrap();
+    ssh::store::remember_fingerprint(&MOVED.to_string(), port, &fp).unwrap();
+    let mgr = manager(&discovered(&[candidate(1)]));
+    let mut wrong_password = bound("moved", port);
+    wrong_password.auth = SshAuthRecord::Password { password: "wrong".into() };
+    mgr.update_registry(vec![wrong_password]);
+    let notices = mgr.recovery().subscribe();
+
+    let error = open(&mgr, "moved").await.err().expect("认证失败");
+    assert_eq!(error, ssh::SshOpenError::AuthFailed { method: "密码".into() }, "{error:?}");
+    drop(notices);
+    server.abort();
+}
+
+/// 配置地址已被有效邻居记录证明属于其它设备：不向它拨号，直接进入找回。
+#[tokio::test]
+async fn address_taken_over_by_another_device_is_skipped() {
+    ensure_test_config_dir();
+    let guard = tripwire(MOVED, 0).await;
+    let port = guard.local_addr().unwrap().port();
+    let found = discovered(&[candidate(1)]);
+    *found.foreign.lock().unwrap() = vec![MOVED];
+    let mgr = manager(&found);
+    mgr.update_registry(vec![bound("moved", port)]);
+    let mut notices = mgr.recovery().subscribe();
+
+    // 绊线就架在配置地址上：它此刻确实有人在听，但找回规则不允许连它
+    let error = open(&mgr, "moved").await.err().expect("已被其它设备占用的地址不得连接");
+    match &error {
+        ssh::SshOpenError::Other { message } => assert!(message.contains("属于其它设备"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // 配置地址本身也是该 MAC 的候选,但本轮已失败/已易主,不再列出
+    let notice = notices.try_recv().unwrap();
+    assert_eq!(notice.candidates, vec![candidate(1)]);
+    assert!(notice.reason.contains("属于其它设备"), "{}", notice.reason);
+    assert_silent(&guard, "地址已被占用").await;
+}
+
+/// "连接一次"：用户选定的地址只用于下一次连接，不修改配置；用完即失效，目标变更
+/// 时尚未消费的选定一并作废。选定的地址必须是当前有效候选。
+#[tokio::test]
+async fn connect_once_dials_selected_address_once() {
+    ensure_test_config_dir();
+    let (host, port, server) = spawn_echo_ssh_server_abortable().await;
+    let fp = ssh::session::probe_key(&record("probe", &host, port)).await.unwrap();
+    let found = discovered(&[candidate(1)]);
+    let mgr = manager(&found);
+    mgr.update_registry(vec![bound("moved", port)]);
+    let mut notices = mgr.recovery().subscribe();
+
+    // 原目标还没有信任记录:无从核对找回地址的身份,选定时就说明,不留到连接才失败
+    let error = mgr.connect_once("moved", Ipv4Addr::new(127, 0, 0, 1)).unwrap_err();
+    assert!(error.contains("受信任的主机指纹"), "{error}");
+    ssh::store::remember_fingerprint(&MOVED.to_string(), port, &fp).unwrap();
+
+    // 不是当前候选的地址不能选定
+    found.candidates.lock().unwrap().clear();
+    let error = mgr.connect_once("moved", Ipv4Addr::new(127, 0, 0, 1)).unwrap_err();
+    assert!(error.contains("候选地址已失效"), "{error}");
+    assert!(mgr.connect_once("missing", Ipv4Addr::new(127, 0, 0, 1)).is_err());
+    assert!(open(&mgr, "moved").await.is_err(), "没有候选也没有选定时只能失败");
+
+    *found.candidates.lock().unwrap() = vec![candidate(1)];
+    mgr.connect_once("moved", Ipv4Addr::new(127, 0, 0, 1)).unwrap();
+    roundtrip(&mgr, "moved", b"once\n").await;
+    let notice = notices.try_recv().unwrap();
+    assert_eq!(notice.used, Some(Ipv4Addr::new(127, 0, 0, 1)));
+    assert!(notice.reason.is_empty(), "经选定地址一次连上,没有原目标的失败");
+    assert_eq!(mgr.registry_snapshot()[0].host, "127.0.0.2", "连接一次不改写配置");
+    assert!(ssh::store::known_fingerprint(&host, port).is_none(), "不为选定地址复制指纹");
+
+    // 临时地址已消费：终结会话后再开，回到配置地址（此刻没有候选，只能失败）
+    found.candidates.lock().unwrap().clear();
+    let mut renamed = bound("moved", port);
+    renamed.nickname = Some("renamed".into());
+    mgr.update_registry(vec![renamed.clone()]);
+    assert!(open(&mgr, "moved").await.is_err(), "临时地址只能用一次");
+
+    // 选定后目标变了：尚未消费的选定作废
+    *found.candidates.lock().unwrap() = vec![candidate(1)];
+    mgr.connect_once("moved", Ipv4Addr::new(127, 0, 0, 1)).unwrap();
+    found.candidates.lock().unwrap().clear();
+    renamed.nickname = Some("renamed twice".into());
+    mgr.update_registry(vec![renamed]);
+    assert!(open(&mgr, "moved").await.is_err(), "目标变更后不得再按旧选定拨号");
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_connection_consumes_only_its_own_selected_address() {
+    use ss_server::discovery::Origin;
+    ensure_test_config_dir();
+    let (host, port, server) = spawn_echo_ssh_server_abortable().await;
+    let fp = ssh::session::probe_key(&record("probe", &host, port)).await.unwrap();
+    ssh::store::remember_fingerprint(&MOVED.to_string(), port, &fp).unwrap();
+    let found = discovered(&[candidate(1), candidate(3)]);
+    let mgr = manager(&found);
+    let device = bound("test-once", port);
+    mgr.update_registry(vec![device.clone()]);
+    let mut notices = mgr.recovery().subscribe();
+    mgr.connect_once_for(&device.id, Ipv4Addr::LOCALHOST, Origin::Test).unwrap();
+
+    // 终端不能误用测试连接的选择，多候选仍应提示。
+    assert!(open(&mgr, &device.id).await.is_err());
+    assert_eq!(notices.recv().await.unwrap().origin, Origin::Session);
+    mgr.test_connection(device.clone()).await.unwrap();
+    let notice = notices.try_recv().unwrap();
+    assert_eq!(notice.origin, Origin::Test);
+    assert_eq!(notice.used, Some(Ipv4Addr::LOCALHOST));
+    assert!(notice.reason.is_empty());
+    assert!(mgr.test_connection(device.clone()).await.is_err());
+    assert_eq!(notices.try_recv().unwrap().used, None);
+    assert!(open(&mgr, &device.id).await.is_err());
+    server.abort();
+}
+
+/// 未绑定 MAC 的连接完全不经过地址找回：不查发现结果、不提示。
+#[tokio::test]
+async fn unbound_connection_never_consults_discovery() {
+    ensure_test_config_dir();
+    let guard = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0)).await.unwrap();
+    let port = guard.local_addr().unwrap().port();
+    let found = discovered(&[candidate(3)]);
+    let mgr = manager(&found);
+    mgr.update_registry(vec![record("plain", &MOVED.to_string(), port)]);
+    let mut notices = mgr.recovery().subscribe();
+
+    assert!(open(&mgr, "plain").await.is_err());
+    assert_eq!(found.lookups.load(Ordering::SeqCst), 0, "未绑定不得查询发现结果");
+    assert!(notices.try_recv().is_err());
+    assert_silent(&guard, "未绑定").await;
 }

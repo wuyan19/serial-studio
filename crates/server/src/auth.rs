@@ -193,7 +193,7 @@ fn start(state: &AppState, r: &mut Request) {
             _=rx=>return,
             _=policy.wait_for(|v|*v!=rev)=>Err("outcome_unknown"),
             _=tokio::time::sleep(Duration::from_secs(30))=>Err("outcome_unknown"),
-            result=ssh::privileged::run(&host,&fp,&op)=>result,
+            result=ssh::privileged::run(&host,&fp,&op,&state.ssh)=>result,
         };
         let mut list = state.access.broker.0.lock().unwrap();
         if let Some(r) = list.iter_mut().find(|r| r.id == id && r.cancel.is_some()) {

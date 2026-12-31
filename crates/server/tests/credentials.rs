@@ -220,7 +220,7 @@ async fn vault_migration_approval_and_echo_isolation() {
     assert_eq!(
         ssh::managed::references(&state.ssh)
             .iter()
-            .filter(|(id, _, _)| id == &shared.id)
+            .filter(|(id, _, _, host_id)| id == &shared.id && host_id == "device")
             .count(),
         2
     );
@@ -305,7 +305,7 @@ async fn live_config_login() {
         record.auth = auth;
         let label = ssh::auth_label_of(&record.auth);
         let now = std::time::Instant::now();
-        if ssh::session::test_connection(record.clone()).await.is_err() {
+        if ssh::session::test_connection(record.clone(), &ss_server::discovery::Recovery::local()).await.is_err() {
             panic!("trusted {label} login failed")
         }
         println!("verified {label} login {} ms", now.elapsed().as_millis());
@@ -405,7 +405,7 @@ async fn encrypted_identity_uses_only_key_passphrase() {
     let host:SshHostRecord=serde_json::from_value(json!({"id":"lab","host":"127.0.0.1","port":port,"username":"demo","auth":{"type":"encrypted","keyPath":key_path,"credentialId":row.id}})).unwrap();
     ssh::managed::save(&state.ssh, vec![host], true, Some(&fp)).unwrap();
     let saved = state.ssh.registry_snapshot().remove(0);
-    let result = ssh::session::test_connection(saved).await;
+    let result = ssh::session::test_connection(saved, &ss_server::discovery::Recovery::local()).await;
     let list = call(&state, "a", "credential_list", json!({})).await;
     assert_eq!(list["credentials"], json!([]));
     assert!(!std::fs::read_to_string(dir.join("ssh_hosts.json"))
@@ -415,6 +415,58 @@ async fn encrypted_identity_uses_only_key_passphrase() {
     std::fs::remove_dir_all(dir).unwrap();
     assert!(result.is_ok());
 }
+#[tokio::test]
+async fn draft_login_requires_matching_confirmation_and_leaves_no_binding() {
+    use ss_credentials::{Purpose, Registry, SensitiveInput};
+    use ssh::managed::test_draft;
+
+    let _lock = TEST_LOCK.lock().await;
+    let dir = std::env::temp_dir().join(format!("ss-draft-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("SERIAL_STUDIO_CONFIG_DIR", &dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let key = russh::keys::PrivateKey::random(
+        &mut rand::rng(),
+        russh::keys::ssh_key::Algorithm::Ed25519,
+    ).unwrap();
+    let fp = key.public_key().fingerprint(russh::keys::ssh_key::HashAlg::Sha256).to_string();
+    let config = Arc::new(server::Config { keys: vec![key], ..Default::default() });
+    let login = Uuid::new_v4().to_string();
+    let registry = Registry::new(dir.clone());
+    let row = registry.save_for(
+        None, "draft".into(), String::new(), true,
+        Some(&SensitiveInput::new(login.clone()).unwrap()), Some(vec![Purpose::Login]),
+    ).unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let fake = Fake { login: login.clone(), sudo: String::new() };
+            if let Ok(running) = server::run_stream(config.clone(), socket, fake).await {
+                let _ = running.await;
+            }
+        }
+    });
+    let manager = ssh::SshManager::empty();
+    let mut draft: SshHostRecord = serde_json::from_value(json!({
+        "id":"", "host":"127.0.0.1", "port":port, "username":"test",
+        "auth":{"type":"shared", "credentialId":row.id, "fingerprint":fp}
+    })).unwrap();
+    let pending = test_draft(&manager, draft.clone(), None).await.unwrap();
+    assert_eq!(pending.as_ref(), Some(&fp));
+    assert!(test_draft(&manager, draft.clone(), Some("wrong".into())).await.is_err());
+    assert_eq!(test_draft(&manager, draft.clone(), pending).await.unwrap(), None);
+    assert!(ssh::store::known_fingerprint(&draft.host, port).is_none());
+    assert!(!dir.join("ssh_hosts.json").exists());
+    assert!(manager.registry_snapshot().is_empty());
+    ssh::store::remember_fingerprint(&draft.host, port, "changed").unwrap();
+    assert!(test_draft(&manager, draft.clone(), Some(fp)).await.is_err());
+    draft.auth = SshAuthRecord::Password { password: String::new() };
+    assert!(test_draft(&manager, draft, None).await.is_err());
+    server.abort();
+    registry.delete(&row.id).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]

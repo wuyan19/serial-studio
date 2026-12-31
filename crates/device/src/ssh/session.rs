@@ -10,11 +10,20 @@
 //!
 //! Host key 校验:TOFU——首连指纹记入 ssh_known_hosts.json;已记录且不匹配则
 //! 拒绝(check_server_key 返 false,日志带两端指纹),下次连接仍拒绝直到人工清除。
+//!
+//! 地址找回(绑定 MAC 的连接):配置地址**拨号阶段**失败(无地址/超时/拒绝/无路由)时,
+//! 向发现模块查已有结果(邻居表 + 扫描缓存,不发起扫描)。唯一新候选自动试一次,多个
+//! 候选或无法验证原目标身份时只提示。找回地址**只替换拨号 IP**——主机密钥仍按原
+//! host:port 的信任记录核验,未知/变化即停,不自动信任、不复制指纹;认证、密钥类失败
+//! 不触发换址。成功后配置的 host 不变。
 
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::discovery::{original_ips, Kind, Notice, Origin, Peer, Plan, Recovery};
 use russh::client::{self, Handle};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::ssh_key::HashAlg;
@@ -22,11 +31,13 @@ use russh::keys::{load_secret_key, PrivateKeyWithHashAlg, PublicKeyOrCertificate
 use russh::{Channel, ChannelMsg};
 
 use super::port_io::SshSharedIo;
+use super::recovered::Dial;
 use super::store::{self, SshAuthRecord, SshHostRecord};
 use super::SshOpenError;
 
 /// 会话级命令(同步侧 → 命令循环)。实例级操作转发给实例任务(见 InstanceCmd)。
 pub(crate) enum SshCommand {
+    Peer { reply: tokio::sync::oneshot::Sender<Option<Peer>> },
     /// 打开一个实例(channel + PTY + shell)。shared 由调用方创建,回执成功后
     /// SshPortIo 即可读;失败信息映射 SerialError::OpenFailed 口径。
     Open {
@@ -60,23 +71,31 @@ enum InstanceCmd {
 
 /// 一台设备的会话句柄(同步侧持有)。dead = 连接已断,open_blocking 据此重建。
 pub(crate) struct SshSession {
+    pub(super) peer: Arc<std::sync::OnceLock<Peer>>,
     pub(crate) cmd_tx: tokio::sync::mpsc::UnboundedSender<SshCommand>,
     pub(crate) dead: Arc<AtomicBool>,
 }
 
 /// 连接总预算(TCP + 握手 + 认证),超时报 OpenFailed。
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 绑定了 MAC 的连接,其配置地址是直连局域网设备:不该久等,超时后尽快转去找回新地址。
+const BOUND_TIMEOUT: Duration = Duration::from_secs(8);
+/// 经找回地址/用户选定地址的一次尝试:直连且刚确认可达,预算从紧。
+const RECOVER_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// 建连 + 认证 + 命令循环。连接失败:dead 置位 + **排空在途命令**(Open 立即回执
 /// 失败原因,调用方不等满超时),随后任务退出。
-pub(crate) async fn run_session(
+pub(super) async fn run_session(
     record: SshHostRecord,
     pin: Option<String>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SshCommand>,
     dead: Arc<AtomicBool>,
+    active: Arc<std::sync::OnceLock<Peer>>,
+    recovery: Recovery,
+    target: Dial,
 ) {
-    let handle = match connect_pinned(&record, pin).await {
-        Ok(h) => h,
+    let (handle, peer) = match connect(&record, pin, &recovery, target, Origin::Session).await {
+        Ok(connected) => connected,
         Err(e) => {
             dead.store(true, Ordering::Release);
             tracing::warn!(
@@ -93,7 +112,8 @@ pub(crate) async fn run_session(
             return;
         }
     };
-    command_loop(handle, record, &mut cmd_rx, dead).await
+    if let Some(endpoint) = peer { let _ = active.set(endpoint); }
+    command_loop(handle, peer, record, &mut cmd_rx, dead).await
 }
 
 // ===== host key(TOFU,三态) =====
@@ -104,6 +124,7 @@ pub(crate) async fn run_session(
 // `classified` 带回 connect_and_auth(russh 的 UnknownKey 错误本身不带指纹)。
 
 pub(crate) struct HostKeyChecker {
+    confirmed_once: Option<String>,
     pin: Option<String>,
     host: String,
     port: u16,
@@ -191,8 +212,19 @@ pub fn trust_verified(record: SshHostRecord, expected: Option<&str>) -> Result<S
 
 /// 设备测试连接(管理弹窗「测试」):建连 + host key 校验 + 认证,随即断开。
 /// 不经过会话池(不创建/复用 SshSession)——测试是只读探测,不留连接。
-pub async fn test_connection(record: SshHostRecord) -> Result<(), SshOpenError> {
-    let handle = connect_and_auth(&record).await?;
+pub async fn test_connection(
+    record: SshHostRecord,
+    recovery: &Recovery,
+) -> Result<(), SshOpenError> {
+    test_with_target(record, recovery, Dial { target: Target::Auto, offers: None }).await
+}
+
+pub(super) async fn test_with_target(
+    record: SshHostRecord,
+    recovery: &Recovery,
+    target: Dial,
+) -> Result<(), SshOpenError> {
+    let handle = connect_and_auth(&record, recovery, target, Origin::Test).await?;
     let _ = handle
         .disconnect(russh::Disconnect::ByApplication, "test ok", "Serial Studio")
         .await;
@@ -208,7 +240,20 @@ impl client::Handler for HostKeyChecker {
     ) -> Result<bool, Self::Error> {
         let fp = fingerprint_of(key);
         let kt = key_type_of(key);
-        match store::known_fingerprint(&self.host, self.port) {
+        let known = store::known_fingerprint(&self.host, self.port);
+        // A one-time confirmation can cover a missing trust entry, never a mismatch.
+        if let Some(expected) = &self.confirmed_once {
+            if expected != &fp || self.pin.as_ref().is_some_and(|pin| pin != &fp) {
+                *self.classified.lock().unwrap() = Some(SshOpenError::into_freeform(
+                    "主机指纹与确认或绑定记录不一致，已停止测试".into(),
+                ));
+                return Ok(false);
+            }
+            if known.is_none() {
+                return Ok(true);
+            }
+        }
+        match known {
             Some(known) if known == fp && self.pin.as_ref().is_none_or(|pin| pin == &fp) => {
                 Ok(true)
             }
@@ -277,6 +322,7 @@ pub async fn probe_key(record: &SshHostRecord) -> Result<String, String> {
 #[ignore = "requires SS_TEST_LOCAL_HOST and SSH on port 22"]
 async fn measure_local_ssh() {
     let record = SshHostRecord {
+        mac: None,
         host: std::env::var("SS_TEST_LOCAL_HOST").unwrap(),
         id: "probe".into(),
         port: 22,
@@ -304,73 +350,350 @@ async fn measure_local_ssh() {
 
 // ===== 连接与认证 =====
 
-pub(crate) async fn connect_and_auth(
+pub(super) async fn connect_and_auth(
     record: &SshHostRecord,
+    recovery: &Recovery,
+    target: Dial,
+    origin: Origin,
 ) -> Result<Handle<HostKeyChecker>, SshOpenError> {
-    let pin = match &record.auth {
+    connect(record, auth_pin(record), recovery, target, origin)
+        .await
+        .map(|(handle, _)| handle)
+}
+
+fn auth_pin(record: &SshHostRecord) -> Option<String> {
+    match &record.auth {
         SshAuthRecord::Shared { fingerprint, .. }
         | SshAuthRecord::Encrypted { fingerprint, .. }
         | SshAuthRecord::Credential { fingerprint, .. } => Some(fingerprint.clone()),
         _ => None,
-    };
-    connect_pinned(record, pin).await
+    }
 }
 
-pub(crate) async fn connect_pinned(
+// Dial exactly the form target, even when the saved device has MAC recovery enabled.
+pub(super) async fn test_draft(
+    record: &SshHostRecord,
+    confirmed_once: Option<&str>,
+) -> Result<Option<String>, String> {
+    let profile = match &record.auth {
+        SshAuthRecord::Config { alias } => Some(super::profile::checked(alias, record)?),
+        _ => None,
+    };
+    let pin = auth_pin(record);
+    match establish(record, pin.clone(), profile.as_ref(), None, CONNECT_TIMEOUT, confirmed_once).await {
+        Ok((handle, _)) => {
+            let _ = handle.disconnect(russh::Disconnect::ByApplication, "test ok", "").await;
+            Ok(None)
+        }
+        Err(Attempt::Rejected(SshOpenError::HostKeyUnknown { fingerprint, .. })) => {
+            if pin.is_some_and(|expected| expected != fingerprint) {
+                return Err("主机指纹与凭据绑定不一致，已停止测试".into());
+            }
+            Ok(Some(fingerprint))
+        }
+        Err(Attempt::Unreachable(e) | Attempt::Rejected(e)) => Err(e.message()),
+    }
+}
+
+/// 拨号目标:`Auto` = 配置地址(失败后按绑定 MAC 找回);`Once` = 用户在候选提示里
+/// 选定的地址,仅本次连接临时改拨,不修改配置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Auto,
+    Once(Ipv4Addr),
+}
+
+/// 一次连接尝试的失败分类:只有拨号阶段失败才允许触发换址。
+enum Attempt {
+    /// 无地址 / 超时 / 拒绝 / 无路由——对端还没来得及表态,地址可能已变。
+    Unreachable(SshOpenError),
+    /// 握手、主机密钥或认证失败——对端已表态,保留原错误,不换址。
+    Rejected(SshOpenError),
+}
+
+impl Attempt {
+    fn host_key(error: &SshOpenError) -> bool {
+        matches!(
+            error,
+            SshOpenError::HostKeyUnknown { .. } | SshOpenError::HostKeyChanged { .. }
+        )
+    }
+}
+
+/// 建连 + 认证,返回 (句柄, 实际使用的找回地址)。`via` = None 按配置地址解析拨号,
+/// Some 则直拨该地址;两种情况的主机密钥都按**原** host:port 的信任记录核验。
+async fn establish(
     record: &SshHostRecord,
     pin: Option<String>,
-) -> Result<Handle<HostKeyChecker>, SshOpenError> {
-    let profile = if let SshAuthRecord::Config { alias } = &record.auth {
-        Some(super::profile::checked(alias, record).map_err(SshOpenError::into_freeform)?)
-    } else {
-        None
-    };
+    profile: Option<&super::profile::Profile>,
+    via: Option<Ipv4Addr>,
+    limit: Duration,
+    confirmed_once: Option<&str>,
+) -> Result<(Handle<HostKeyChecker>, Option<Peer>), Attempt> {
     let classified = Arc::new(std::sync::Mutex::new(None));
-    let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
+    let dialed = AtomicBool::new(false);
+    let r = tokio::time::timeout(limit, async {
         let checker = HostKeyChecker {
+            confirmed_once: confirmed_once.map(str::to_owned),
             pin,
             host: record.host.clone(),
             port: record.port,
             classified: Arc::clone(&classified),
         };
-        let mut handle = connect_ssh(record, checker).await.map_err(|error| {
-            let hint = match &error {
-                russh::Error::NoCommonAlgo {
-                    kind: russh::AlgorithmKind::Mac,
-                    theirs,
-                    ..
-                } if !record.allow_legacy_mac && theirs.iter().any(|mac| mac == "hmac-sha1") => {
-                    "。可在此 SSH 设备的编辑页面开启「允许旧版 MAC（hmac-sha1）」后重试。"
-                }
-                _ => "",
-            };
-            SshOpenError::into_freeform(format!(
-                "连接 {}:{} 失败: {error}{hint}",
-                record.host, record.port
-            ))
-        })?;
-        if !authenticate(&mut handle, record, profile).await? {
-            return Err(SshOpenError::AuthFailed {
-                method: auth_label(&record.auth).to_string(),
-            });
+        let socket = match via {
+            Some(ip) => tokio::net::TcpStream::connect(SocketAddr::from((ip, record.port))).await,
+            None => crate::endpoint::connect(&record.host, record.port).await,
         }
-        Ok(handle)
+        .map_err(|e| {
+            Attempt::Unreachable(SshOpenError::into_freeform(format!(
+                "连接 {}:{} 失败: {e}",
+                via.map(|ip| ip.to_string())
+                    .unwrap_or_else(|| record.host.clone()),
+                record.port
+            )))
+        })?;
+        dialed.store(true, Ordering::Release);
+        let peer = Peer::capture(&socket);
+        let config = client_config(record);
+        if config.nodelay {
+            let _ = socket.set_nodelay(true);
+        }
+        let mut handle = client::connect_stream(config, socket, checker)
+            .await
+            .map_err(|error| {
+                let hint = match &error {
+                    russh::Error::NoCommonAlgo {
+                        kind: russh::AlgorithmKind::Mac,
+                        theirs,
+                        ..
+                    } if !record.allow_legacy_mac
+                        && theirs.iter().any(|mac| mac == "hmac-sha1") =>
+                    {
+                        "。可在此 SSH 设备的编辑页面开启「允许旧版 MAC（hmac-sha1）」后重试。"
+                    }
+                    _ => "",
+                };
+                Attempt::Rejected(SshOpenError::into_freeform(format!(
+                    "连接 {}:{} 失败: {error}{hint}",
+                    record.host, record.port
+                )))
+            })?;
+        if !authenticate(&mut handle, record, profile, confirmed_once)
+            .await
+            .map_err(Attempt::Rejected)?
+        {
+            return Err(Attempt::Rejected(SshOpenError::AuthFailed {
+                method: auth_label(&record.auth).to_string(),
+            }));
+        }
+        Ok((handle, peer))
     })
     .await;
+    let classified = classified.lock().unwrap().take();
     match r {
-        Ok(Ok(h)) => Ok(h),
-        Ok(Err(e)) => {
-            let cls = classified.lock().unwrap().take();
-            Err(cls.unwrap_or(e))
-        }
-        Err(_) => Err(classified.lock().unwrap().take().unwrap_or_else(|| {
-            SshOpenError::into_freeform(format!(
+        Ok(Ok(handle)) => Ok(handle),
+        // 主机密钥分类只可能出现在握手阶段
+        Ok(Err(Attempt::Unreachable(error))) => Err(Attempt::Unreachable(error)),
+        Ok(Err(Attempt::Rejected(error))) => Err(Attempt::Rejected(classified.unwrap_or(error))),
+        Err(_) => {
+            let message = SshOpenError::into_freeform(format!(
                 "连接 {}:{} 超时({}秒)",
                 record.host,
                 record.port,
-                CONNECT_TIMEOUT.as_secs()
-            ))
-        })),
+                limit.as_secs()
+            ));
+            Err(if dialed.load(Ordering::Acquire) {
+                Attempt::Rejected(classified.unwrap_or(message))
+            } else {
+                Attempt::Unreachable(message)
+            })
+        }
+    }
+}
+
+/// 连接一台设备:配置地址优先,失败后按绑定 MAC 找回。成功时返回实际套接字端点。
+/// 地址找回是尽力而为:任何查表失败都只是退回
+/// 原错误,不改变未绑定 MAC 时的行为。
+pub(super) async fn connect(
+    record: &SshHostRecord,
+    pin: Option<String>,
+    recovery: &Recovery,
+    target: Dial,
+    origin: Origin,
+) -> Result<(Handle<HostKeyChecker>, Option<Peer>), SshOpenError> {
+    let profile = if let SshAuthRecord::Config { alias } = &record.auth {
+        Some(super::profile::checked(alias, record).map_err(SshOpenError::into_freeform)?)
+    } else {
+        None
+    };
+    let bound = record.mac.as_deref();
+    // 能否验证原目标身份:原 host:port 必须已有信任记录。没有就不向任何找回地址
+    // 发起连接——那等同于对陌生主机做首次信任。
+    let known = store::known_fingerprint(&record.host, record.port);
+    let verifiable = known.is_some();
+    // 找回拨号固定本次核验的指纹，用户确认保存时再次校验信任记录。
+    let recovered_pin = pin.clone().or(known);
+    let Dial { target, offers } = target;
+    let verified = recovered_pin.clone();
+
+    // 原目标的失败摘要:临时地址一次连上时为空,走完配置地址失败后才有值
+    let reason = Arc::new(std::sync::Mutex::new(String::new()));
+    let announce = {
+        let reason = Arc::clone(&reason);
+        move |candidates: Vec<crate::discovery::Candidate>, used| {
+            recovery.announce(Notice {
+                kind: Kind::Ssh,
+                id: record.id.clone(),
+                origin,
+                host: record.host.clone(),
+                reason: reason.lock().unwrap().clone(),
+                candidates,
+                used,
+                save_token: used.and_then(|ip| offers.as_ref()?.issue(record, ip, verified.as_deref()?)),
+            })
+        }
+    };
+    // 用户选定的临时地址优先。它拒绝连接(密钥/认证)即如实报告、不再回退;只是
+    // 不可达才回到常规流程。
+    let deferred = if let Target::Once(ip) = target {
+        match establish(
+            record,
+            recovered_pin.clone(),
+            profile.as_ref(),
+            Some(ip),
+            RECOVER_TIMEOUT,
+            None,
+        )
+        .await
+        {
+            Ok(connected) => {
+                // 用户选定的地址连上了：同样告知实际地址(配置不变)
+                announce(vec![], Some(ip));
+                return Ok(connected);
+            }
+            Err(Attempt::Rejected(e)) if Attempt::host_key(&e) => {
+                return Err(SshOpenError::into_freeform(format!(
+                    "选定的地址 {ip} 主机密钥核验未通过,已停止(不会自动信任新地址):{}",
+                    e.message()
+                )))
+            }
+            Err(Attempt::Rejected(e)) => return Err(e),
+            Err(Attempt::Unreachable(e)) => Some(e),
+        }
+    } else {
+        None
+    };
+
+    // 配置地址。绑定了 MAC 且该地址是 IPv4 字面量时,有效邻居记录若已明确显示它
+    // 属于其它设备,就不向它拨号(连上也是别的主机)。
+    let literal = bound.and_then(|_| {
+        record
+            .host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<Ipv4Addr>()
+            .ok()
+    });
+    let taken_over = match (bound, literal) {
+        (Some(mac), Some(ip)) if !recovery.foreign(mac, &[ip]).is_empty() => Some(ip),
+        _ => None,
+    };
+    let failure = match taken_over {
+        Some(ip) => Attempt::Unreachable(SshOpenError::into_freeform(format!(
+            "配置地址 {ip} 当前属于其它设备(MAC 与绑定不符),未向它发起连接"
+        ))),
+        None => {
+            let limit = if bound.is_some() {
+                BOUND_TIMEOUT
+            } else {
+                CONNECT_TIMEOUT
+            };
+            match establish(record, pin.clone(), profile.as_ref(), None, limit, None).await {
+                Ok(connected) => return Ok(connected),
+                Err(failure) => failure,
+            }
+        }
+    };
+    let error = match failure {
+        // 握手/密钥/认证失败:对端已表态,不换址
+        Attempt::Rejected(e) => return Err(e),
+        Attempt::Unreachable(e) => deferred.map_or(e.clone(), |first| {
+            SshOpenError::into_freeform(format!("{};{}", first.message(), e.message()))
+        }),
+    };
+    *reason.lock().unwrap() = error.message();
+    let Some(mac) = bound else {
+        return Err(error);
+    };
+
+    // 拨号失败 → 找回。配置地址解析出的 IP 全部视为本轮已失败,不再作为候选。
+    let original = match literal {
+        Some(ip) => vec![ip],
+        None => original_ips(&record.host).await,
+    };
+    let mut failed = original.clone();
+    if let Target::Once(ip) = target {
+        // 选定地址已经拨号失败，不能在本轮自动找回时再次尝试。
+        failed.push(ip);
+    }
+    let mut plan = recovery.plan(mac, &original, &failed);
+    if !verifiable {
+        // 无法验证原目标身份:唯一候选也不自动尝试,只提示
+        if let Plan::One(candidate) = plan {
+            plan = Plan::Ask(vec![candidate]);
+        }
+    }
+    match plan {
+        // 唯一新候选:自动尝试一次。端口、账号、认证方式与授权范围都不变。
+        Plan::One(candidate) => {
+            match establish(
+                record,
+                recovered_pin,
+                profile.as_ref(),
+                Some(candidate.ip),
+                RECOVER_TIMEOUT,
+                None,
+            )
+            .await
+            {
+                Ok(connected) => {
+                    tracing::info!(
+                        "SSH 设备 {}({}) 配置地址 {} 不可达,经找回地址 {} 连接成功",
+                        record.id,
+                        record.label(),
+                        record.host,
+                        candidate.ip
+                    );
+                    announce(vec![], Some(candidate.ip));
+                    return Ok(connected);
+                }
+                // 身份核验不过即停:不弹"信任指纹",不把新地址的指纹写到原主机名下
+                Err(Attempt::Rejected(e)) if Attempt::host_key(&e) => {
+                    return Err(SshOpenError::into_freeform(format!(
+                        "{};找回的地址 {} 主机密钥核验未通过,已停止(不会自动信任新地址):{}",
+                        error.message(),
+                        candidate.ip,
+                        e.message()
+                    )))
+                }
+                // 身份已核实,认证失败与原流程一致(前端走重输密码闭环)
+                Err(Attempt::Rejected(e @ SshOpenError::AuthFailed { .. })) => return Err(e),
+                Err(Attempt::Rejected(e)) | Err(Attempt::Unreachable(e)) => {
+                    return Err(SshOpenError::into_freeform(format!(
+                        "{};按 MAC 找回的地址 {} 也未能连接:{}",
+                        error.message(),
+                        candidate.ip,
+                        e.message()
+                    )))
+                }
+            }
+        }
+        // 多个候选(或无法验证身份):交给用户选择,不轮流试连
+        Plan::Ask(candidates) => {
+            announce(candidates, None);
+            Err(error)
+        }
+        Plan::None => Err(error),
     }
 }
 
@@ -402,12 +725,13 @@ fn expand_tilde(p: &str) -> String {
 async fn authenticate(
     handle: &mut Handle<HostKeyChecker>,
     record: &SshHostRecord,
-    profile: Option<super::profile::Profile>,
+    profile: Option<&super::profile::Profile>,
+    confirmed_once: Option<&str>,
 ) -> Result<bool, SshOpenError> {
     use ss_credentials::Purpose;
     let user = record.username.as_str();
     let resolve = |id: &str, fp: &str, purpose| {
-        if super::vault::fingerprint(record).as_deref() != Ok(fp) {
+        if confirmed_once != Some(fp) && super::vault::fingerprint(record).as_deref() != Ok(fp) {
             return Err(SshOpenError::into_freeform("凭据绑定不匹配".into()));
         }
         super::vault::registry()
@@ -492,7 +816,11 @@ async fn authenticate(
         }
         SshAuthRecord::Agent | SshAuthRecord::Auto { .. } | SshAuthRecord::Config { .. } => {
             if !matches!(record.auth, SshAuthRecord::Agent) {
-                let mut plan = profile.unwrap_or_default();
+                let mut plan = super::profile::Profile::default();
+                if let Some(imported) = profile {
+                    plan.keys = imported.keys.clone();
+                    plan.identities_only = imported.identities_only;
+                }
                 if let SshAuthRecord::Auto {
                     keys,
                     identities_only,
@@ -593,6 +921,7 @@ async fn authenticate(
 /// 命令循环:路由会话级命令到实例任务。连接级错误 → 标 dead + 关全部实例。
 async fn command_loop(
     handle: Handle<HostKeyChecker>,
+    peer: Option<Peer>,
     record: SshHostRecord,
     cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SshCommand>,
     dead: Arc<AtomicBool>,
@@ -665,6 +994,9 @@ async fn command_loop(
                 if let Some(tx) = instances.get(&instance) {
                     let _ = tx.send(InstanceCmd::Resize(cols, rows));
                 }
+            }
+            SshCommand::Peer { reply } => {
+                let _ = reply.send(if handle.is_closed() { None } else { peer });
             }
             SshCommand::Shutdown => break, // 设备记录变更/删除 → 统一收尾
         }

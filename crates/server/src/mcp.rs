@@ -2057,6 +2057,7 @@ mod ssh_display_tests {
         let m = SshManager::empty();
         m.update_registry(vec![
             SshHostRecord {
+                mac: None,
                 sudo: None,
                 allow_legacy_mac: false,
                 id: "ssh-x1".into(),
@@ -2074,6 +2075,7 @@ mod ssh_display_tests {
                 }],
             },
             SshHostRecord {
+                mac: None,
                 sudo: None,
                 allow_legacy_mac: false,
                 id: "ssh-x2".into(),

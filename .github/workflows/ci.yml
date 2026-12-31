@@ -13,6 +13,19 @@ on:
   pull_request:
 
 jobs:
+  discovery-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Test device discovery on macOS
+        run: cargo test --locked -p ss-device --lib discovery
+      # 系统凭据库的真实往返(钥匙串):macOS 后端在 Windows 开发机上只能 type-check,
+      # 这是唯一会真正执行它的地方。
+      - name: Test credential vault on macOS
+        run: cargo test --locked -p ss-credentials
+
   test:
     strategy:
       fail-fast: false
@@ -47,5 +60,7 @@ jobs:
           npm ci
           npm run build
 
+      # ss-credentials 的 vault 往返在 Windows 上对真实凭据管理器执行;
+      # ubuntu runner 没有会话总线,该用例自动跳过——但 Linux 后端(dbus/zbus)仍会被编译。
       - name: Run tests
-        run: cargo test -p ss-core -p ss-server -p ss-device -p ss-appimage-updater --no-fail-fast
+        run: cargo test -p ss-core -p ss-server -p ss-device -p ss-appimage-updater -p ss-credentials --no-fail-fast

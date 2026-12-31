@@ -46,7 +46,7 @@ pub fn manage(state: &AppState, edit: Edit) -> Result<Value, String> {
 }
 fn manage_locked(state: &AppState, edit: Edit) -> Result<Value, String> {
     let refs = crate::ssh::managed::references(&state.ssh);
-    if refs.iter().any(|(id, purpose, _)| {
+    if refs.iter().any(|(id, purpose, ..)| {
         Some(id) == edit.id.as_ref()
             && (edit.action == "delete"
                 || edit.purposes.as_ref().is_some_and(|p| !p.contains(purpose)))

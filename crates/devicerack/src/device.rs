@@ -69,6 +69,7 @@ impl SshChannelConfig {
     /// allow_legacy_mac 透传（老交换机兼容开关，与 serial-studio 同语义）。
     pub fn to_host_record(&self) -> ss_server::ssh::SshHostRecord {
         ss_server::ssh::SshHostRecord {
+            mac: None,
             sudo: None,
             allow_legacy_mac: self.allow_legacy_mac,
             id: self.id.clone(),

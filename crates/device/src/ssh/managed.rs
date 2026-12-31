@@ -14,6 +14,7 @@ pub fn local_only(r: &Host) -> bool {
 }
 pub fn summary(mut hosts: Vec<Host>) -> Vec<Host> {
     for r in &mut hosts {
+        r.mac = None;
         r.sudo = None;
         match r.auth {
             Auth::Shared { .. } | Auth::Encrypted { .. } => {
@@ -38,6 +39,45 @@ pub fn desktop_summary(mut hosts: Vec<Host>) -> Vec<Host> {
     hosts
 }
 
+/// Test a desktop draft without modifying the registry, vault, trust store or session pool.
+/// A returned fingerprint requires a separate, explicit one-time confirmation.
+pub async fn test_draft(
+    manager: &SshManager,
+    mut draft: Host,
+    verified: Option<String>,
+) -> Result<Option<String>, String> {
+    if draft.host.trim().is_empty() || draft.username.trim().is_empty() || draft.port == 0 {
+        return Err("请填写主机、端口和用户名".into());
+    }
+    let hosts = manager.registry_snapshot();
+    let previous = hosts.iter().find(|h| same(h, &draft));
+    let unchanged = previous.is_some_and(|h| h.auth == draft.auth);
+    match &mut draft.auth {
+        Auth::Password { password } if password.is_empty() => {
+            draft.auth = previous
+                .filter(|h| matches!(h.auth, Auth::Credential { .. }))
+                .ok_or("仅可在原设备上使用旧版密码")?
+                .auth.clone();
+        }
+        Auth::Credential { .. } | Auth::Password { .. } => {
+            return Err("请选择密码管理中的登录密码".into());
+        }
+        Auth::Shared { fingerprint, .. } | Auth::Encrypted { fingerprint, .. } if !unchanged => {
+            // Never accept a draft's self-reported credential binding.
+            let Some(fp) = &verified else {
+                let seen = super::session::probe_key(&draft).await?;
+                if store::known_fingerprint(&draft.host, draft.port).is_some_and(|old| old != seen) {
+                    return Err("主机指纹已变化，已停止测试，请核对主机身份".into());
+                }
+                return Ok(Some(seen));
+            };
+            fingerprint.clone_from(fp);
+        }
+        _ => {}
+    }
+    super::session::test_draft(&draft, verified.as_deref()).await
+}
+
 fn discard(r: &Host) {
     if let Auth::Credential {
         credential_id,
@@ -45,7 +85,7 @@ fn discard(r: &Host) {
     } = &r.auth
     {
         if vault::remove(r, fingerprint, credential_id).is_err() {
-            tracing::warn!("无法删除旧 SSH 凭据，请检查 Windows 凭据管理器");
+            tracing::warn!("无法删除旧 SSH 凭据，请检查系统凭据库");
         }
     }
 }
@@ -244,22 +284,22 @@ fn upgrade(hosts: Vec<Host>) -> Vec<Host> {
     next
 }
 
-pub fn references(manager: &SshManager) -> Vec<(String, ss_credentials::Purpose, String)> {
+pub fn references(manager: &SshManager) -> Vec<(String, ss_credentials::Purpose, String, String)> {
     use ss_credentials::Purpose;
     let mut out = vec![];
     for host in manager.registry_snapshot() {
         let label = host.label();
         match host.auth {
             Auth::Shared { credential_id, .. } => {
-                out.push((credential_id, Purpose::Login, label.clone()))
+                out.push((credential_id, Purpose::Login, label.clone(), host.id.clone()))
             }
             Auth::Encrypted { credential_id, .. } => {
-                out.push((credential_id, Purpose::KeyPassphrase, label.clone()))
+                out.push((credential_id, Purpose::KeyPassphrase, label.clone(), host.id.clone()))
             }
             _ => {}
         }
         if let Some(binding) = host.sudo {
-            out.push((binding.id, Purpose::Sudo, label))
+            out.push((binding.id, Purpose::Sudo, label, host.id))
         }
     }
     out
@@ -281,13 +321,21 @@ fn summary_legacy(mut hosts: Vec<Host>) -> Vec<Host> {
 
 pub fn save(
     manager: &SshManager,
-    hosts: Vec<Host>,
+    mut hosts: Vec<Host>,
     desktop: bool,
     verified: Option<&str>,
 ) -> Result<(), String> {
     let _edit = EDIT.lock().unwrap();
     let old = manager.registry_snapshot();
     store::validate_file()?;
+    for host in &mut hosts {
+        if desktop {
+            crate::discovery::normalize(&mut host.mac)?;
+        } else {
+            host.mac = old.iter().find(|r| r.id == host.id && r.host == host.host)
+                .and_then(|r| r.mac.clone());
+        }
+    }
     if hosts
         .iter()
         .any(|r| matches!(r.auth, Auth::Credential { .. }))

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
+use crate::discovery::Recovery;
 use crate::protocol::DeviceStateView;
 use crate::PortView;
 
@@ -72,6 +73,8 @@ pub struct DeviceClientManager {
     self_weak: std::sync::Mutex<std::sync::Weak<DeviceClientManager>>,
     /// 本机实例 id(spawn client 时注入,握手自报用)。
     instance_id: String,
+    /// 地址找回(候选来源 + 通知出口)。装配点与 SshManager 共享同一实例。
+    recovery: std::sync::Mutex<Recovery>,
 }
 
 struct DeviceCredential {
@@ -80,6 +83,17 @@ struct DeviceCredential {
 }
 
 impl DeviceClientManager {
+    /// 只取通过握手且仍在线的主 WebSocket，不使用配对或文件传输连接。
+    pub fn online_peer(&self, id: &str, host: &str, port: u16) -> Option<crate::discovery::Peer> {
+        let devices = self.devices.lock().unwrap();
+        let client = devices.get(id)?;
+        let dev = client.device();
+        if dev.host != host || dev.secure_port.unwrap_or(dev.port) != port {
+            return None;
+        }
+        client.online_peer()
+    }
+
     fn remote(&self, id: &str) -> Option<RemoteDevice> {
         self.devices
             .lock()
@@ -100,7 +114,19 @@ impl DeviceClientManager {
             started: AtomicBool::new(false),
             self_weak: std::sync::Mutex::new(std::sync::Weak::new()),
             instance_id: instance_id.into(),
+            recovery: std::sync::Mutex::new(Recovery::local()),
         }
+    }
+
+    /// 注入地址找回服务(装配点共享实例;测试注入模拟发现结果)。
+    pub fn with_recovery(self, recovery: Recovery) -> Self {
+        *self.recovery.lock().unwrap() = recovery;
+        self
+    }
+
+    /// 当前地址找回服务(新建 client 时取用;桌面壳据此订阅换址通知)。
+    pub fn recovery(&self) -> Recovery {
+        self.recovery.lock().unwrap().clone()
     }
 
     pub fn is_private(&self, id: &str) -> bool {
@@ -164,12 +190,16 @@ impl DeviceClientManager {
         let token = self.credential(&dev);
         // 对齐重连循环的 CONNECT_TIMEOUT:裸 connect 在 Windows/mio 下对死端口
         // 可能永不完成(见 unreachable_relay 测试注释),不包超时会挂到 execute 的 30s。
-        tokio::time::timeout(
+        let connected = tokio::time::timeout(
             client::CONNECT_TIMEOUT,
             client::connect_device(&dev, token.as_deref(), false),
         )
-        .await
-        .map_err(|_| "远程设备连接超时".to_string())?
+        .await;
+        match connected {
+            Ok(Ok((socket, _))) => Ok(socket),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("远程设备连接超时".to_string()),
+        }
     }
 
     /// self-weak 注入:Arc 包装后由装配处调一次(create_state / 测试 boot)。
@@ -281,6 +311,11 @@ impl DeviceClientManager {
                         tracing::info!("设备 {} 昵称更新为 {:?}", d.id, d.nickname);
                         c.set_nickname(d.nickname.clone());
                     }
+                    // 绑定变化同样原地更新:连接不断;正在等用户按旧绑定选地址则恢复重试
+                    if c.mac() != d.mac {
+                        tracing::info!("设备 {} 的 MAC 绑定更新为 {:?}", d.id, d.mac);
+                        c.set_mac(d.mac.clone());
+                    }
                 }
                 // 地址变(stale 已删)或新 id → 建连
                 _ => self.spawn_client_locked(&mut devices, d.clone()),
@@ -300,6 +335,7 @@ impl DeviceClientManager {
             self.self_weak.lock().unwrap().clone(),
             self.device_bus.clone(),
             self.meta_bus.clone(),
+            self.recovery(),
         ));
         let id = client.device().id.clone();
         devices.insert(id, Arc::clone(&client));
@@ -492,6 +528,7 @@ mod tests {
 
     fn dev(id: &str, nickname: Option<&str>) -> RemoteDevice {
         RemoteDevice {
+            mac: None,
             secure_port: None,
             tls_only: false,
             verify_http: false,

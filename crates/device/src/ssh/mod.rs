@@ -14,6 +14,7 @@
 //! - 本文件      管理器门面:注册表同步、会话池、open_blocking(CompositeOpener 入口)、
 //!   实例键分配(纯函数)
 
+mod recovered;
 pub mod profile;
 pub mod files;
 pub mod port_io;
@@ -26,15 +27,17 @@ pub mod privileged;
 pub use session::auth_label as auth_label_of;
 pub use store::{SshAuthRecord, SshEndpointRecord, SshHostRecord};
 
+use crate::discovery::{Origin, Recovery};
 use serde::{Deserialize, Serialize};
 use ss_core::{PortIo, SerialConfig, SerialError};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use port_io::{SshPortIo, SshSharedIo};
-use session::{run_session, SshCommand, SshSession};
+use session::{run_session, Target, SshCommand, SshSession};
 
 fn compose_key(host_id: &str, name: &str) -> String {
     format!("{host_id}{}{name}", ss_core::PORT_KEY_SEP)
@@ -49,8 +52,12 @@ fn open_failed(instance: &str, e: SshOpenError) -> SerialError {
     }
 }
 
-/// open 命令回执等待上限:覆盖 连接(15s) + 通道/PTY 建立。
-const OPEN_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+/// open 命令回执等待上限:覆盖最慢的连接路径 + 通道/PTY 建立。最慢路径是绑定 MAC 的
+/// 设备——临时地址(6s)不可达后回退配置地址(8s),再经找回地址重试(6s),合计 20s;
+/// 必须大于 run_session 的最长连接耗时,否则回执超时后会话却在稍后建成,通道无人对账。
+const OPEN_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+/// "连接一次"选定的临时地址多久内没被消费就作废。
+const ONCE_TTL: Duration = Duration::from_secs(60);
 
 /// SSH open 失败的结构化分类(线格式 tag=kind/字段 camelCase,前端据此弹对应交互:
 /// auth_failed → 重输密码闭环;host_key_unknown → 首连指纹确认;
@@ -121,9 +128,28 @@ pub struct SshManager {
     /// 实例别名(运行时,内存):实例全键 → 别名。实例是运行时产物,别名随实例
     /// 生灭——关闭/断开即失,不落盘(区别于端点定义别名,后者在注册表)。
     instance_aliases: Mutex<std::collections::HashMap<String, String>>,
+    /// 地址找回(候选来源 + 通知出口)。装配点与 DeviceClientManager 共享同一实例。
+    recovery: Recovery,
+    offers: recovered::Offers,
+    /// "连接一次":(hostId, 操作入口) → (临时地址, 选定时刻)。下一次连接消费,过期作废。
+    once: Mutex<HashMap<(String, Origin), (Ipv4Addr, Instant)>>,
 }
 
 impl SshManager {
+    /// 仅询问已有会话，绝不为查询地址建立新连接。
+    pub async fn online_peer(&self, id: &str, host: &str, port: u16) -> Option<crate::discovery::Peer> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        {
+            let sessions = self.sessions.lock().unwrap();
+            let (_, session) = sessions.iter().find(|(key, _)| key == id)?;
+            session.cmd_tx.send(SshCommand::Peer { reply }).ok()?;
+        }
+        let peer = tokio::time::timeout(Duration::from_secs(2), rx).await.ok()?.ok()??;
+        self.registry.lock().unwrap().iter()
+            .any(|r| r.id == id && r.host == host && r.port == port)
+            .then_some(peer)
+    }
+
     /// 读 ssh_hosts.json 构造(生产组装点)。
     pub fn from_registry() -> Self {
         Self {
@@ -136,7 +162,71 @@ impl SshManager {
             ),
             sessions: Mutex::new(Vec::new()),
             instance_aliases: Mutex::new(std::collections::HashMap::new()),
+            recovery: Recovery::local(),
+            offers: Default::default(),
+            once: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 注入地址找回服务(装配点共享实例;测试注入模拟发现结果)。
+    pub fn with_recovery(mut self, recovery: Recovery) -> Self {
+        self.recovery = recovery;
+        self
+    }
+
+    pub fn recovery(&self) -> &Recovery {
+        &self.recovery
+    }
+
+    /// "连接一次":用户在候选提示里选定地址后,下一次连接临时改拨该地址(不修改配置)。
+    /// 选定后复核候选此刻仍解析到绑定的 MAC;连接时照常按原 host:port 核验主机密钥。
+    pub fn connect_once(&self, host_id: &str, ip: Ipv4Addr) -> Result<(), String> {
+        self.connect_once_for(host_id, ip, Origin::Session)
+    }
+
+    /// 仅由同一入口的下一次拨号消费，避免后台文件操作与终端互相取走临时地址。
+    pub fn connect_once_for(&self, host_id: &str, ip: Ipv4Addr, origin: Origin) -> Result<(), String> {
+        let record = self
+            .registry_snapshot()
+            .into_iter()
+            .find(|r| r.id == host_id)
+            .ok_or_else(|| format!("未知 SSH 设备: {host_id}"))?;
+        let mac = record
+            .mac
+            .as_deref()
+            .ok_or("该连接未绑定 MAC 地址,无法按地址找回")?;
+        // 连接时照常按原 host:port 核验主机密钥——原目标没有信任记录就无从核验,
+        // 提前说明,而不是让用户选完才失败。
+        if store::known_fingerprint(&record.host, record.port).is_none() {
+            return Err("该连接还没有受信任的主机指纹,无法核对找回地址的身份。请先按原地址连接并确认指纹".into());
+        }
+        self.recovery.confirm(mac, ip)?;
+        self.once
+            .lock()
+            .unwrap()
+            .insert((host_id.to_owned(), origin), (ip, Instant::now()));
+        Ok(())
+    }
+
+    /// 桌面测试连接使用独立的一次性选择，不影响普通会话或远程测试请求。
+    pub async fn test_connection(&self, record: SshHostRecord) -> Result<(), SshOpenError> {
+        let target = self.dial(&record.id, Origin::Test);
+        session::test_with_target(record, self.recovery(), target).await
+    }
+
+    fn dial(&self, id: &str, origin: Origin) -> recovered::Dial {
+        recovered::Dial { target: self.take_target(id, origin), offers: Some(self.offers.clone()) }
+    }
+
+    /// 取走"连接一次"选定的临时地址(一次性;过期未用即作废)。
+    fn take_target(&self, host_id: &str, origin: Origin) -> Target {
+        self.once
+            .lock()
+            .unwrap()
+            .remove(&(host_id.to_owned(), origin))
+            .filter(|(_, at)| at.elapsed() <= ONCE_TTL)
+            .map(|(ip, _)| Target::Once(ip))
+            .unwrap_or(Target::Auto)
     }
 
     /// 空管理器(测试)。
@@ -146,11 +236,14 @@ impl SshManager {
             registry: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
             instance_aliases: Mutex::new(std::collections::HashMap::new()),
+            recovery: Recovery::local(),
+            offers: Default::default(),
+            once: Mutex::new(HashMap::new()),
         }
     }
 
     /// 全量替换注册表(ssh_save 后调用)。端点缺失兜底默认 shell。
-    /// 变更/删除的设备同步终结其活会话——否则 ensure_session 持续返回旧连接,
+    /// 仅修改 MAC 时保留现有会话；其余变更/删除的设备同步终结其活会话——否则 ensure_session 持续返回旧连接,
     /// 新终端静默挂在旧 host/凭据上直到连接碰巧死亡。
     pub fn update_registry(&self, list: Vec<SshHostRecord>) {
         let new_list: Vec<SshHostRecord> = list
@@ -173,6 +266,14 @@ impl SshManager {
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|(id, s)| {
             if changed_or_removed.contains(id) {
+                // MAC 只用于下次拨号。保留现有终端，但仍清除旧绑定的一次性选择。
+                if let (Some(previous), Some(next)) = (old.get(id), new_list.iter().find(|n| &n.id == id)) {
+                    let mut updated = previous.clone();
+                    updated.mac.clone_from(&next.mac);
+                    if &updated == next {
+                        return true;
+                    }
+                }
                 let _ = s.cmd_tx.send(SshCommand::Shutdown);
                 tracing::info!("SSH 设备 {} 记录已变更/删除,终结既有会话", id);
                 false
@@ -181,6 +282,12 @@ impl SshManager {
             }
         });
         drop(sessions);
+        self.offers.invalidate(&changed_or_removed);
+        // 目标已变,尚未消费的"连接一次"不再适用
+        self.once
+            .lock()
+            .unwrap()
+            .retain(|(id, _), _| !changed_or_removed.contains(id));
         *self.registry.lock().unwrap() = new_list;
     }
 
@@ -456,12 +563,24 @@ impl SshManager {
             SshAuthRecord::Shared { fingerprint, .. } | SshAuthRecord::Encrypted { fingerprint, .. } | SshAuthRecord::Credential { fingerprint, .. } => Some(fingerprint.clone()),
             _ => store::known_fingerprint(&record.host,record.port),
         };
+        let peer = Arc::new(std::sync::OnceLock::new());
         let session = Arc::new(SshSession {
+            peer: peer.clone(),
             cmd_tx: cmd_tx.clone(),
             dead: Arc::clone(&dead),
         });
         let rt = tokio::runtime::Handle::current();
-        rt.spawn(run_session(record.clone(), pin, cmd_rx, dead));
+        let recovery = self.recovery.clone();
+        let target = self.dial(&record.id, Origin::Session);
+        rt.spawn(run_session(
+            record.clone(),
+            pin,
+            cmd_rx,
+            dead,
+            peer,
+            recovery,
+            target,
+        ));
         sessions.push((record.id.clone(), Arc::clone(&session)));
         session
     }
@@ -508,6 +627,22 @@ mod tests {
 
     fn key(s: &str) -> String {
         s.to_string()
+    }
+
+    #[test]
+    fn once_targets_are_isolated_and_expire_for_every_origin() {
+        let manager = SshManager::empty();
+        let origins = [Origin::Session, Origin::Test, Origin::Files, Origin::Exec];
+        for origin in origins {
+            let mut once = manager.once.lock().unwrap();
+            once.insert(("host".into(), origin), (Ipv4Addr::LOCALHOST, Instant::now()));
+            once.insert(("old".into(), origin), (Ipv4Addr::LOCALHOST, Instant::now() - ONCE_TTL - Duration::from_secs(1)));
+        }
+        for origin in origins {
+            assert_eq!(manager.take_target("old", origin), Target::Auto);
+            assert_eq!(manager.take_target("host", origin), Target::Once(Ipv4Addr::LOCALHOST));
+            assert_eq!(manager.take_target("host", origin), Target::Auto);
+        }
     }
 
     #[test]
@@ -573,6 +708,7 @@ mod tests {
     fn open_unknown_endpoint_rejected() {
         let m = SshManager::empty();
         m.update_registry(vec![SshHostRecord {
+            mac: None,
             sudo: None,
             allow_legacy_mac: false,
             id: "h1".into(),

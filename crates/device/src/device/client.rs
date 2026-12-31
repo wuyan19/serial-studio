@@ -9,10 +9,16 @@
 //! 对外只暴露同步入口(open_blocking 等,在 manager 的 spawn_blocking 里调),
 //! 与异步会话经 unbounded 命令通道 + std mpsc 回执交互。命令通道由 writer 独占
 //! 消费(单写者保序:open/write/close 同通道,close 不走旁路)。
+//!
+//! 地址找回(绑定 MAC 的设备):连接在**网络层**失败(无地址/超时/拒绝/无路由)时,在
+//! 现有重连周期内查已有发现结果(不发起扫描)。远程服务的连接身份就是 URL 里的主机,
+//! 无法在发送敏感信息前验证"原服务",所以首版只提示候选、由用户核对后修改目标,
+//! 不自动切换;等待用户选择期间暂停自动重试。
 
 use std::io;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
@@ -22,6 +28,7 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+use crate::discovery::{original_ips, Kind, Notice, Origin, Peer, Plan, Recovery};
 use crate::protocol::{parse_data_frame, ClientMsg, DeviceStateView, ServerMsg};
 use crate::PortView;
 
@@ -50,11 +57,41 @@ pub(crate) type WsStream = WebSocketStream<Box<dyn DeviceSocket>>;
 type WsSink = SplitSink<WsStream, Message>;
 const HTTP_PAIR_PROTOCOL: &str = "serial-studio.access.v1";
 
+/// 设备连接失败的分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConnectError {
+    /// 网络层不可达(无地址/超时/拒绝/无路由):对端还没来得及表态,地址可能已变——
+    /// 绑定了 MAC 时可据此查找新地址。
+    Unreachable { message: String },
+    /// 配置、证书、访问验证或协议问题:保留原错误,不触发换址。
+    Fatal(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unreachable { message } | Self::Fatal(message) => message,
+        })
+    }
+}
+
+// connect_device 里除 TCP 拨号外的失败都是 Fatal:字符串错误一律归此类。
+impl From<&str> for ConnectError {
+    fn from(message: &str) -> Self {
+        Self::Fatal(message.to_owned())
+    }
+}
+impl From<String> for ConnectError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
 pub(crate) async fn connect_device(
     dev: &RemoteDevice,
     token: Option<&str>,
     verify: bool,
-) -> Result<WsStream, String> {
+) -> Result<(WsStream, Option<Peer>), ConnectError> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::{
         header::SEC_WEBSOCKET_PROTOCOL, HeaderValue, StatusCode,
@@ -93,9 +130,10 @@ pub(crate) async fn connect_device(
             .map_err(|_| "远程授权凭证无效")?;
         request.headers_mut().insert("Authorization", value);
     }
-    let tcp = crate::endpoint::connect(host, port)
-        .await
-        .map_err(|e| e.to_string())?;
+    let tcp = crate::endpoint::connect(host, port).await.map_err(|e| ConnectError::Unreachable {
+        message: e.to_string(),
+    })?;
+    let peer = Peer::capture(&tcp);
     let stream: Box<dyn DeviceSocket> = if secure {
         let config = tls_client_config()?;
         let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_owned())
@@ -129,13 +167,14 @@ pub(crate) async fn connect_device(
     {
         return Err("远程设备未开启 HTTP 访问验证或版本不支持".into());
     }
-    Ok(socket)
+    Ok((socket, peer))
 }
 
 #[tokio::test]
 #[ignore = "requires SS_TEST_LOCAL_HOST running Serial Studio on port 18700"]
 async fn measure_local_ws() {
     let dev = RemoteDevice {
+        mac: None,
         host: std::env::var("SS_TEST_LOCAL_HOST").unwrap(),
         port: 18700,
         id: "probe".into(),
@@ -145,7 +184,7 @@ async fn measure_local_ws() {
         verify_http: false,
     };
     let start = std::time::Instant::now();
-    let mut ws = tokio::time::timeout(CONNECT_TIMEOUT, connect_device(&dev, None, false))
+    let (mut ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_device(&dev, None, false))
         .await
         .unwrap()
         .unwrap();
@@ -177,7 +216,9 @@ fn tls_client_config() -> Result<Arc<tokio_rustls::rustls::ClientConfig>, String
 
 pub(super) async fn verify_access(dev: &RemoteDevice, code: &str) -> Result<String, String> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let mut socket = connect_device(dev, None, true).await?;
+        let (mut socket, _) = connect_device(dev, None, true)
+            .await
+            .map_err(|e| e.to_string())?;
         socket
             .send(Message::Text(serde_json::json!({"code": code}).to_string()))
             .await
@@ -238,6 +279,16 @@ pub(crate) struct DeviceInner {
     /// Weak 防 Arc 循环——manager 持本 client 的 Arc)。
     pub(crate) owner: std::sync::Weak<super::DeviceClientManager>,
     pub(crate) online: AtomicBool,
+    peer: Mutex<Option<Peer>>,
+    /// 当前 MAC 绑定。dev 是构造时快照——绑定变化经 update_registry 原地更新,
+    /// **读绑定一律走 [`DeviceClient::mac`]**。
+    pub(crate) mac: RwLock<Option<String>>,
+    /// 地址找回(候选来源 + 通知出口)。
+    pub(crate) recovery: Recovery,
+    /// 已因原地址不可达提示过候选,正在等用户选择:期间暂停自动重试,避免重复提示。
+    pub(crate) waiting: AtomicBool,
+    /// 用户决定/绑定变化的通知。watch 保留最新值,先决定后等待也不丢唤醒。
+    pub(crate) decision: tokio::sync::watch::Sender<u64>,
     /// 命令通道(writer 独占消费;断连期间的积压在新会话开始时被丢弃——陈旧
     /// Open/Write 重放会打开无人对账的端口/突发打到串口设备)。
     pub(crate) cmd_tx: tokio::sync::mpsc::UnboundedSender<DeviceCommand>,
@@ -277,9 +328,11 @@ impl DeviceClient {
         owner: std::sync::Weak<super::DeviceClientManager>,
         device_bus: broadcast::Sender<DeviceEvent>,
         meta_bus: broadcast::Sender<()>,
+        recovery: Recovery,
     ) -> Self {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let nickname = std::sync::RwLock::new(dev.nickname.clone());
+        let mac = std::sync::RwLock::new(dev.mac.clone());
         Self {
             inner: Arc::new(DeviceInner {
                 dev,
@@ -287,6 +340,11 @@ impl DeviceClient {
                 self_id,
                 owner,
                 online: AtomicBool::new(false),
+                peer: Mutex::new(None),
+                mac,
+                recovery,
+                waiting: AtomicBool::new(false),
+                decision: tokio::sync::watch::Sender::new(0),
                 cmd_tx,
                 ports: Mutex::new(Vec::new()),
                 cached_ports: Mutex::new(Vec::new()),
@@ -317,9 +375,31 @@ impl DeviceClient {
         *self.inner.nickname.write().unwrap() = n;
     }
 
+    /// 当前 MAC 绑定。
+    pub fn mac(&self) -> Option<String> {
+        self.inner.mac.read().unwrap().clone()
+    }
+
+    /// 原地更新 MAC 绑定(update_registry:同 id 同地址仅绑定变)——不触碰连接。
+    /// 若正等待用户就旧绑定选地址,恢复自动重试(旧候选已不适用)。
+    pub fn set_mac(&self, mac: Option<String>) {
+        *self.inner.mac.write().unwrap() = mac;
+        self.inner.waiting.store(false, Ordering::Relaxed);
+        self.inner.decision.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     /// 端口列表缓存快照(列表合并用)。
     pub(crate) fn cached_ports_snapshot(&self) -> Vec<PortView> {
         self.inner.cached_ports.lock().unwrap().clone()
+    }
+
+    pub(super) fn online_peer(&self) -> Option<Peer> {
+        let peer = self.inner.peer.lock().unwrap();
+        if self.online() && !self.inner.stopped.load(Ordering::Relaxed) {
+            *peer
+        } else {
+            None
+        }
     }
 
     pub fn online(&self) -> bool {
@@ -434,11 +514,89 @@ impl DeviceClient {
         self.set_offline("设备已移除");
     }
 
+    /// 绑定了 MAC 且配置地址是 IPv4 字面量时,返回已被有效邻居记录证明属于其它设备
+    /// 的那个地址——不应再向它拨号(连上也是别的主机)。
+    fn taken_over(&self) -> Option<Ipv4Addr> {
+        let bound = self.mac()?;
+        let ip = self
+            .inner
+            .dev
+            .host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<Ipv4Addr>()
+            .ok()?;
+        if self.inner.recovery.foreign(bound.as_str(), &[ip]).is_empty() {
+            return None;
+        }
+        Some(ip)
+    }
+
+    /// 一次连接尝试。配置地址已被其它设备占用时直接判为不可达,不拨号。
+    async fn dial(
+        &self,
+        token: Option<&str>,
+        taken_over: Option<Ipv4Addr>,
+    ) -> Result<(WsStream, Option<Peer>), ConnectError> {
+        if let Some(ip) = taken_over {
+            return Err(ConnectError::Unreachable {
+                message: format!("配置地址 {ip} 当前属于其它设备(MAC 与绑定不符),未向它发起连接"),
+            });
+        }
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_device(&self.inner.dev, token, false),
+        )
+        .await
+        .unwrap_or(Err(ConnectError::Unreachable {
+            message: "连接超时".into(),
+        }))
+    }
+
+    /// 原目标不可达且绑定了 MAC:查**已有**发现结果(邻居表 + 扫描缓存,不发起扫描)。
+    /// 有新候选即提示用户核对;配置地址已被其它设备占用时即使没找到新地址也要说明
+    /// 原因(`taken_over`)。返回 true = 已提示并进入等待,调用方暂停自动重试。
+    async fn suggest(&self, reason: String, taken_over: bool) -> bool {
+        let Some(mac) = self.mac() else {
+            return false;
+        };
+        // 没有界面在接收提示(headless / 独立 ss-server):不进入等待,照常重试
+        if !self.inner.recovery.watched() {
+            return false;
+        }
+        let original = original_ips(&self.inner.dev.host).await;
+        let candidates = match self.inner.recovery.plan(&mac, &original, &original) {
+            Plan::None if !taken_over => return false,
+            Plan::None => vec![],
+            Plan::One(candidate) => vec![candidate],
+            Plan::Ask(candidates) => candidates,
+        };
+        tracing::info!(
+            "设备 {}({}) 原地址不可达,发现绑定 MAC 的其它地址 {} 个,等待用户选择",
+            self.inner.dev.id,
+            self.inner.dev.host,
+            candidates.len()
+        );
+        self.inner.waiting.store(true, Ordering::Relaxed);
+        self.inner.recovery.announce(Notice {
+            kind: Kind::Remote,
+            id: self.inner.dev.id.clone(),
+            origin: Origin::Session,
+            host: self.inner.dev.host.clone(),
+            reason,
+            candidates,
+            used: None,
+            save_token: None,
+        });
+        true
+    }
+
     fn set_offline(&self, reason: &str) {
         // 状态沿闸门:Online→Offline 必发(was_online);初态 Connecting 的首次失败
         // 也发(闩锁未扣);重试环内的重复失败静默(已扣)——否则每次退避重试都
         // 推一次 Devices 快照,多设备多客户端下放大成消息风暴。
         let was_online = self.inner.online.swap(false, Ordering::Relaxed);
+        *self.inner.peer.lock().unwrap() = None;
         let already_announced = self.inner.announced.swap(true, Ordering::Relaxed);
         if !was_online && already_announced {
             return;
@@ -493,23 +651,40 @@ impl DeviceClient {
             if self.inner.stopped.load(Ordering::Relaxed) {
                 return;
             }
+            // 等待用户选择新地址期间暂停自动重试(避免重复提示);用户改址/忽略会
+            // 重建或停止本 client,绑定变化经 set_mac 唤醒后继续。
+            if self.inner.waiting.load(Ordering::Relaxed) {
+                let mut decision = self.inner.decision.subscribe();
+                tokio::select! {
+                    _ = self.inner.session_stop.notified() => {},
+                    _ = decision.changed() => {},
+                }
+                continue;
+            }
             let token = self
                 .inner
                 .owner
                 .upgrade()
                 .and_then(|owner| owner.credential(&self.inner.dev));
-            let connected = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                connect_device(&self.inner.dev, token.as_deref(), false),
-            )
-            .await;
+            let taken_over = self.taken_over();
+            let connected = self.dial(token.as_deref(), taken_over).await;
+            let mut unreachable: Option<String> = None;
             match connected {
-                Ok(Ok(ws)) => {
+                Ok((ws, peer)) => {
                     tracing::info!("设备 {}({}) 已连接", self.inner.dev.id, self.inner.dev.host);
                     backoff = Duration::from_secs(1);
-                    self.session(ws, Arc::clone(&cmd_rx)).await;
+                    self.session(ws, peer, Arc::clone(&cmd_rx)).await;
                 }
-                Ok(Err(e)) => {
+                Err(ConnectError::Unreachable { message }) => {
+                    tracing::info!(
+                        "设备 {}({}) 不可达: {}",
+                        self.inner.dev.id,
+                        self.inner.dev.host,
+                        message
+                    );
+                    unreachable = Some(message);
+                }
+                Err(ConnectError::Fatal(e)) => {
                     tracing::info!(
                         "设备 {}({}) 连接失败: {}",
                         self.inner.dev.id,
@@ -517,18 +692,16 @@ impl DeviceClient {
                         e
                     );
                 }
-                Err(_) => {
-                    tracing::info!(
-                        "设备 {}({}) 连接超时",
-                        self.inner.dev.id,
-                        self.inner.dev.host
-                    );
-                }
             }
             if self.inner.stopped.load(Ordering::Relaxed) {
                 return;
             }
             self.set_offline("设备连接断开");
+            if let Some(reason) = unreachable {
+                if self.suggest(reason, taken_over.is_some()).await {
+                    continue; // 已提示:暂停重试,等用户决定
+                }
+            }
             // 退避:1s×2^n ±20% jitter,cap 30s
             let jitter = 0.8 + (simple_rand() % 40) as f64 / 100.0;
             let wait = backoff.mul_f64(jitter);
@@ -542,6 +715,7 @@ impl DeviceClient {
     async fn session(
         &self,
         ws: WsStream,
+        peer: Option<Peer>,
         cmd_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<DeviceCommand>>>,
     ) {
         let (sink, mut stream) = ws.split();
@@ -600,6 +774,7 @@ impl DeviceClient {
         // 自连(把本机地址注册为远程设备)是合法形态——环检测(段重复 + 语义判据)
         // 保证列表不增殖;open 镜像口路由回本机 manager,即本地口的远程视图,
         // 占有权语义照常(附加到同一端口)。
+        *self.inner.peer.lock().unwrap() = peer;
         self.inner.online.store(true, Ordering::Relaxed);
         // 复位离线闩锁:本轮在线期间的断开要走"必发"沿;再次失败也重新广播
         self.inner.announced.store(false, Ordering::Relaxed);

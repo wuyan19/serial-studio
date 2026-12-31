@@ -159,6 +159,7 @@ async fn explicit_http_verification_is_local_only_and_requires_server_opt_in() {
     let b = boot_as(true, "inst-b-auth-http").await;
     let addr: std::net::SocketAddr = b.addr.parse().unwrap();
     let remote = ss_core::RemoteDevice {
+        mac: None,
         id: b.instance_id.into(),
         host: addr.ip().to_string(),
         port: addr.port(),
@@ -209,6 +210,7 @@ async fn explicit_http_verification_is_local_only_and_requires_server_opt_in() {
     assert!(!devices.contains(&remote.id));
 
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         tls_only: false,
         verify_http: false,
         ..remote.clone()
@@ -259,6 +261,7 @@ async fn cascade_open_write_echo() {
 
     // A 注册 B 并启动设备连接池
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -359,6 +362,7 @@ async fn cascade_device_offline_keeps_holders() {
     let key = format!("{}::COM7", b.instance_id);
 
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -413,6 +417,7 @@ async fn cascade_force_close_kicks_without_device_flap() {
     let key = format!("{}::COM7", b.instance_id);
 
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -578,6 +583,7 @@ async fn self_connection_mirror_no_echo() {
     let self_seg = a.instance_id; // 自连学习后段名 = 自身实例 id
 
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -658,6 +664,7 @@ async fn self_connection_no_meta_storm() {
     let a = boot(false).await;
     let port_num = a.addr.parse::<std::net::SocketAddr>().unwrap().port();
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -702,6 +709,7 @@ async fn disconnect_releases_remote_ownership() {
     let b = boot(true).await;
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -754,6 +762,7 @@ async fn cascade_set_alias_routes_reply() {
     let b = boot(true).await;
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -919,6 +928,7 @@ async fn legacy_peer_local_prefixed_wire_names() {
 
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1081,6 +1091,7 @@ async fn alias_suffix_open_registers_resolved_name() {
 
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1225,6 +1236,7 @@ async fn mutual_registration_list_no_proliferation() {
 
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1390,6 +1402,7 @@ async fn cascade_three_level_real_hub_list_and_open() {
     // B:真实实例,注册桩 C
     let b = boot(false).await;
     b.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1403,6 +1416,7 @@ async fn cascade_three_level_real_hub_list_and_open() {
     // A:真实实例,注册真实 B
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1494,6 +1508,7 @@ async fn cascade_disconnected_propagates_per_port() {
 
     let b = boot(false).await;
     b.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1506,6 +1521,7 @@ async fn cascade_disconnected_propagates_per_port() {
 
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1667,6 +1683,7 @@ async fn three_level_cascade_routes_end_to_end() {
     // A 注册 B 并等在线
     let a = boot(false).await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1738,6 +1755,7 @@ async fn learned_id_adopts_placeholder() {
     let b = boot_as(/*echo*/ true, "inst-b").await;
     let a = boot_as(false, "inst-a").await;
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1808,6 +1826,7 @@ async fn mutual_registration_no_ghost_with_identity() {
 
     // 互注册(占位 id,学习后各自替换为对方实例 id)
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1817,6 +1836,7 @@ async fn mutual_registration_no_ghost_with_identity() {
         nickname: None,
     }]);
     b.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1889,6 +1909,7 @@ async fn duplicate_device_conflict_keeps_placeholder() {
     // 同地址两条记录(不同占位 id)
     a.devices.update_registry(&[
         ss_core::RemoteDevice {
+            mac: None,
             secure_port: None,
             tls_only: false,
             verify_http: false,
@@ -1898,6 +1919,7 @@ async fn duplicate_device_conflict_keeps_placeholder() {
             nickname: None,
         },
         ss_core::RemoteDevice {
+            mac: None,
             secure_port: None,
             tls_only: false,
             verify_http: false,
@@ -1946,6 +1968,7 @@ async fn runtime_add_connects_without_manual_reconnect() {
     // GUI 常态:数据面已启动,此时才添加远程设备(save_remotes → update_registry)
     a.devices.start();
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,
@@ -1971,6 +1994,12 @@ async fn runtime_add_connects_without_manual_reconnect() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let addr = b.addr.parse::<std::net::SocketAddr>().unwrap();
+    let peer = a.devices.online_peer(&b.instance_id, "127.0.0.1", addr.port()).unwrap();
+    assert_eq!(peer.remote(), addr);
+    assert!(a.devices.online_peer(&b.instance_id, "different", addr.port()).is_none());
+    a.devices.disconnect(&b.instance_id).unwrap();
+    assert!(a.devices.online_peer(&b.instance_id, "127.0.0.1", addr.port()).is_none());
 }
 
 /// 首连失败可见 + 自愈回归:远端暂不可达时,首次失败必须广播 Offline(否则前端
@@ -1986,6 +2015,7 @@ async fn first_connect_failure_announces_then_self_heals() {
     let mut dev_rx = a.devices.subscribe();
     a.devices.start();
     a.devices.update_registry(&[ss_core::RemoteDevice {
+        mac: None,
         secure_port: None,
         tls_only: false,
         verify_http: false,

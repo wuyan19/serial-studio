@@ -1213,7 +1213,7 @@ async fn handle_client_msg(
                 None => Err(crate::ssh::SshOpenError::into_freeform(format!(
                     "未知 SSH 设备: {host_id}"
                 ))),
-                Some(rec) => crate::ssh::session::test_connection(rec).await,
+                Some(rec) => crate::ssh::session::test_connection(rec, state.ssh.recovery()).await,
             };
             match result {
                 Ok(()) => {

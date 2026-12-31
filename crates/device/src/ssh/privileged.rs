@@ -83,14 +83,23 @@ pub async fn run(
     r: &SshHostRecord,
     fp: &str,
     op: &Operation,
+    ssh: &super::SshManager,
 ) -> Result<(u32, Option<&'static str>), &'static str> {
     let command = op.command().ok_or("invalid_action")?;
     if vault::fingerprint(r).as_deref() != Ok(fp) {
         return Err("trust_changed");
     }
-    let handle = session::connect_pinned(r, Some(fp.into()))
-        .await
-        .map_err(|_| "ssh_failed")?;
+    // 锚定本次核验过的指纹:即便经找回地址拨号,主机密钥也必须与它一致
+    let handle = session::connect(
+        r,
+        Some(fp.into()),
+        ssh.recovery(),
+        ssh.dial(&r.id, crate::discovery::Origin::Exec),
+        crate::discovery::Origin::Exec,
+    )
+    .await
+    .map_err(|_| "ssh_failed")?
+    .0;
     let mut channel = handle
         .channel_open_session()
         .await

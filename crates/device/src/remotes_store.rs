@@ -48,6 +48,11 @@ pub fn load() -> Vec<RemoteDevice> {
 /// 全量写 remotes.json（前端 Tauri 用：内存权威整张覆盖）。
 /// 写前校验设备昵称(寻址语义的硬约束,见 validate_nicknames)。
 pub fn save(list: &[RemoteDevice]) -> Result<(), String> {
+    let mut normalized = list.to_vec();
+    for remote in &mut normalized {
+        crate::discovery::normalize(&mut remote.mac)?;
+    }
+    let list = normalized.as_slice();
     validate_nicknames(list)?;
     let _g = LOCK.lock().expect("remotes store lock poisoned");
     let p = crate::config::config_dir()
@@ -95,6 +100,7 @@ mod tests {
 
     fn dev(id: &str, nick: Option<&str>) -> RemoteDevice {
         RemoteDevice {
+            mac: None,
             secure_port: None,
             tls_only: false,
             verify_http: false,
