@@ -4513,3 +4513,45 @@ button {
   background: var(--surface);
   cursor: pointer;
 }
+
+.xterm-screen.input-active .xterm-rows.xterm-focus .xterm-cursor-bar {
+  animation: none !important;
+}
+
+.terminal-preview {
+  display: none;
+  position: absolute;
+  inset-inline: 0;
+  pointer-events: none;
+  z-index: 7;
+}
+
+.xterm-screen.cursor-preview > .xterm-rows.xterm-focus:has(.xterm-cursor-bar) ~ .terminal-preview {
+  display: block;
+}
+
+.terminal-preview > i,
+.terminal-preview > span:not([hidden]) {
+  position: absolute;
+  top: 0;
+  height: 100%;
+}
+
+.terminal-preview > i {
+  width: 1px;
+}
+
+.terminal-preview > span:not([hidden]) {
+  display: grid;
+  white-space: pre;
+  align-items: center;
+  overflow: hidden;
+  font-kerning: none;
+}
+
+@supports selector(:has(*)) {
+  .xterm-screen.cursor-preview .xterm-rows.xterm-focus .xterm-cursor-bar {
+    animation: none !important;
+    box-shadow: none !important;
+  }
+}

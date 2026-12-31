@@ -2,9 +2,6 @@
 //!
 //! 消息词典、编解码全部在此;`ui/src/transport.ts` 是 JS 对侧——两处同步的
 //! 既有纪律不变(改这里必须看那边)。
-//!
-//! 数据帧(Binary,仅 server→client 方向):`[port_len:u8][port UTF-8][data]`;
-//! 普通写入使用 JSON write。WSS 敏感输入用独立的 SSB1 / SSI1 / SSX1 二进制帧。
 
 use serde::{Deserialize, Serialize};
 use ss_core::SerialConfig;
@@ -127,6 +124,8 @@ pub enum ServerMsg {
     Version {
         version: String,
         enable_scripting: bool,
+        #[serde(default)]
+        binary_write_v1: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instance_id: Option<String>,
     },
@@ -363,6 +362,27 @@ pub fn parse_data_frame(frame: &[u8]) -> Option<(&str, &[u8])> {
     Some((port, data))
 }
 
+pub fn write_frame(port: &str, req: u64, data: &[u8]) -> Option<Vec<u8>> {
+    if port.is_empty() || port.len() > u8::MAX as usize {
+        return None;
+    }
+    let mut frame = Vec::with_capacity(9 + port.len() + data.len());
+    frame.push(port.len() as u8);
+    frame.extend_from_slice(port.as_bytes());
+    frame.extend_from_slice(&req.to_be_bytes());
+    frame.extend_from_slice(data);
+    Some(frame)
+}
+
+pub fn parse_write_frame(frame: &[u8]) -> Option<(&str, Option<u64>, &[u8])> {
+    let (port, rest) = parse_data_frame(frame)?;
+    if port.is_empty() {
+        return None;
+    }
+    let req = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
+    Some((port, (req != 0).then_some(req), &rest[8..]))
+}
+
 pub fn to_json(msg: ServerMsg) -> OutFrame {
     OutFrame::Text(serde_json::to_string(&msg).unwrap())
 }
@@ -370,6 +390,34 @@ pub fn to_json(msg: ServerMsg) -> OutFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_write_contract() {
+        let data = [0, 0xff, 0x1b, 13];
+        let port = "主机::shell";
+        let frame = write_frame(port, u64::MAX, &data).unwrap();
+        assert_eq!(
+            parse_write_frame(&frame),
+            Some((port, Some(u64::MAX), &data[..]))
+        );
+        for len in 0..9 + port.len() {
+            assert!(parse_write_frame(&frame[..len]).is_none());
+        }
+        assert!(write_frame(&"a".repeat(256), 1, &data).is_none());
+        assert!(parse_write_frame(&[0; 10]).is_none());
+        assert!(parse_write_frame(&[1, 255, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        let browser = write_frame("A", 0, b"x").unwrap();
+        assert_eq!(browser, [1, b'A', 0, 0, 0, 0, 0, 0, 0, 0, b'x']);
+        assert_eq!(parse_write_frame(&browser), Some(("A", None, &b"x"[..])));
+        let old = r#"{"type":"version","version":"old","enable_scripting":false}"#;
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(old),
+            Ok(ServerMsg::Version {
+                binary_write_v1: false,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn data_frame_layout() {
@@ -478,6 +526,7 @@ mod tests {
         let none = to_json(ServerMsg::Version {
             version: "0.10.4".into(),
             enable_scripting: false,
+            binary_write_v1: false,
             instance_id: None,
         });
         match none {
@@ -498,6 +547,7 @@ mod tests {
         let some = to_json(ServerMsg::Version {
             version: "0.10.4".into(),
             enable_scripting: false,
+            binary_write_v1: false,
             instance_id: Some("inst-x".into()),
         });
         match some {

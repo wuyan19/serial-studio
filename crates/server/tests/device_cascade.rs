@@ -2075,3 +2075,431 @@ async fn first_connect_failure_announces_then_self_heals() {
         ev
     );
 }
+
+async fn cascade_connection(delay: Duration) -> (Instance, Instance, Ws) {
+    let b = boot_as(true, "bench-b").await;
+    let a = boot_as(false, "bench-a").await;
+    let mut port = b.addr.parse::<std::net::SocketAddr>().unwrap().port();
+    if !delay.is_zero() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        port = proxy.local_addr().unwrap().port();
+        let url = b.url();
+        tokio::spawn(async move {
+            let client = tokio_tungstenite::accept_async(proxy.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let server = tokio_tungstenite::connect_async(url).await.unwrap().0;
+            let (to_a, from_a) = client.split();
+            let (to_b, from_b) = server.split();
+            let delayed = move |frame| {
+                let deadline = tokio::time::Instant::now() + delay;
+                async move {
+                    tokio::time::sleep_until(deadline).await;
+                    frame
+                }
+            };
+            tokio::select! {
+                _ = from_a.map(delayed).buffered(64).forward(to_b) => {},
+                _ = from_b.map(delayed).buffered(64).forward(to_a) => {},
+            }
+        });
+    }
+    a.devices.update_registry(&[ss_core::RemoteDevice {
+        id: b.instance_id.into(),
+        host: "127.0.0.1".into(),
+        port,
+        secure_port: None,
+        tls_only: false,
+        mac: None,
+        verify_http: false,
+        nickname: None,
+    }]);
+    a.devices.start();
+    timeout(Duration::from_secs(5), async {
+        while !a.devices.device_states().iter().any(|d| d.online) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut ws = tokio_tungstenite::connect_async(a.url()).await.unwrap().0;
+    send_text(
+        &mut ws,
+        r#"{"action":"open","port":"bench-b::COM7","config":{}}"#,
+    )
+    .await;
+    recv_until(&mut ws, "\"acquired\"").await;
+    (a, b, ws)
+}
+
+async fn close_cascade(mut ws: Ws, b: &Instance) {
+    send_text(
+        &mut ws,
+        r#"{"action":"close","port":"bench-b::COM7","req":5000}"#,
+    )
+    .await;
+    recv_until(&mut ws, "\"req\":5000").await;
+    timeout(Duration::from_secs(5), async {
+        while b.manager.holder_count("COM7").await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ws.close(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn transport_latency_cascade() {
+    let (_a, b, mut ws) = cascade_connection(Duration::ZERO).await;
+    let mut samples = Vec::new();
+    let result = timeout(Duration::from_secs(20), async {
+        for i in 0..220 {
+            let byte = b'a' + (i % 26) as u8;
+            let payload = format!(
+                r#"{{"action":"write","port":"bench-b::COM7","data":"{}"}}"#,
+                byte as char
+            );
+            let start = std::time::Instant::now();
+            send_text(&mut ws, &payload).await;
+            while let Some(msg) = ws.next().await {
+                if let Message::Binary(bin) = msg.unwrap() {
+                    let (port, data) = ss_server::protocol::parse_data_frame(&bin).unwrap();
+                    assert_eq!(port, "bench-b::COM7");
+                    assert_eq!(data, &[byte]);
+                    if i >= 20 {
+                        samples.push(start.elapsed().as_micros());
+                    }
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    close_cascade(ws, &b).await;
+    result.unwrap();
+    assert_eq!(samples.len(), 200);
+    samples.sort_unstable();
+    println!(
+        "WS cascade echo us p50={} p95={} p99={}",
+        samples[99], samples[189], samples[197]
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn transport_latency_delayed_input() {
+    let (_a, b, mut ws) = cascade_connection(Duration::from_millis(20)).await;
+    let expected = b"0123456789abcdefghijklmnopqrstuv";
+    let mut samples = Vec::new();
+    let mut output = Vec::new();
+    let result = timeout(Duration::from_secs(20), async {
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for &byte in expected {
+                let payload = format!(
+                    r#"{{"action":"write","port":"bench-b::COM7","data":"{}"}}"#,
+                    byte as char
+                );
+                ws.feed(Message::Text(payload)).await.unwrap();
+            }
+            ws.flush().await.unwrap();
+            let target = output.len() + expected.len();
+            while output.len() < target {
+                if let Message::Binary(bin) = ws.next().await.unwrap().unwrap() {
+                    let (key, data) = ss_server::protocol::parse_data_frame(&bin).unwrap();
+                    assert_eq!(key, "bench-b::COM7");
+                    output.extend_from_slice(data);
+                }
+            }
+            samples.push(start.elapsed().as_micros());
+        }
+    })
+    .await;
+    close_cascade(ws, &b).await;
+    result.unwrap();
+    samples.sort_unstable();
+    println!(
+        "WS 40ms RTT 32 writes us p50={} max={}",
+        samples[2], samples[4]
+    );
+    assert_eq!(output, expected.repeat(5));
+}
+
+#[tokio::test]
+#[ignore]
+async fn transport_latency_output_burst() {
+    let hub = boot(true).await;
+    let mut ws = tokio_tungstenite::connect_async(hub.url()).await.unwrap().0;
+    recv_until(&mut ws, "\"devices\"").await;
+    let mut frames = 0;
+    let mut samples = Vec::new();
+    let expected: Vec<_> = (0..=255).collect();
+    for _ in 0..50 {
+        let start = std::time::Instant::now();
+        for &byte in &expected {
+            hub.state
+                .event_bus
+                .publish(ss_core::SerialEvent::DataReceived {
+                    port: "COM7".into(),
+                    data: vec![byte],
+                });
+        }
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            while output.len() < expected.len() {
+                if let Message::Binary(bin) = ws.next().await.unwrap().unwrap() {
+                    let (key, data) = ss_server::protocol::parse_data_frame(&bin).unwrap();
+                    assert_eq!(key, "COM7");
+                    output.extend_from_slice(data);
+                    frames += 1;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        samples.push(start.elapsed().as_micros());
+        assert_eq!(output, expected);
+    }
+    samples.sort_unstable();
+    println!(
+        "WS 50x256 bytes frames={frames} burst us p50={} p95={} p99={}",
+        samples[24], samples[47], samples[49]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_mixed_writes_survive_burst() {
+    let hub = boot(true).await;
+    let mut ws = tokio_tungstenite::connect_async(hub.url()).await.unwrap().0;
+    send_text(&mut ws, r#"{"action":"version"}"#).await;
+    let info = recv_until(&mut ws, "\"version\"").await;
+    assert!(info.contains("\"binary_write_v1\":true"));
+    ws.send(Message::Binary(vec![4, 65])).await.unwrap();
+    recv_until(&mut ws, "\"error\"").await;
+    send_text(&mut ws, r#"{"action":"open","port":"COM7","config":{}}"#).await;
+    recv_until(&mut ws, "\"acquired\"").await;
+    let mut expected = Vec::new();
+    for i in 1..=1024u64 {
+        let raw = i.to_be_bytes();
+        expected.extend_from_slice(&raw);
+        let msg = if i % 2 == 0 {
+            Message::Binary(ss_server::protocol::write_frame("COM7", i, &raw).unwrap())
+        } else {
+            Message::Text(serde_json::json!({
+                "action":"write", "port":"COM7", "encoding":"hex", "data":hex::encode(raw), "req":i
+            }).to_string())
+        };
+        ws.feed(msg).await.unwrap();
+    }
+    ws.flush().await.unwrap();
+    let mut output = Vec::new();
+    let mut ack = 0;
+    timeout(Duration::from_secs(10), async {
+        while output.len() < expected.len() || ack < 1024 {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Binary(frame) => {
+                    let (port, data) = ss_server::protocol::parse_data_frame(&frame).unwrap();
+                    assert_eq!(port, "COM7");
+                    output.extend_from_slice(data);
+                }
+                Message::Text(text) => {
+                    let msg: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_ne!(msg["type"], "error", "{text}");
+                    if msg["type"] == "ok" {
+                        ack += 1;
+                        assert_eq!(msg["req"], ack);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(output, expected);
+    send_text(&mut ws, r#"{"action":"close","port":"COM7","req":5000}"#).await;
+    recv_until(&mut ws, "\"req\":5000").await;
+    ws.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn pipelined_writes_preserve_order_and_match_reversed_receipts() {
+    check_pipeline(true).await;
+}
+
+#[tokio::test]
+async fn numbered_legacy_peer_allows_repeats_but_drains_before_changing_keys() {
+    check_pipeline(false).await;
+}
+
+async fn check_pipeline(binary: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut requests = Vec::new();
+        while let Some(Ok(msg)) = ws.next().await {
+            let reply = match msg {
+                Message::Text(text) => {
+                    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    match v["action"].as_str() {
+                        Some("version") => serde_json::json!({
+                            "type":"version","version":"stub","enable_scripting":false,
+                            "instance_id":"bench-b","binary_write_v1":binary
+                        }),
+                        Some("open") => serde_json::json!({
+                            "type":"acquired","port":"COM7","req":v["req"],"opened":true,
+                            "config":SerialConfig::default(),"holders":1
+                        }),
+                        Some("write") if !binary => {
+                            let req = v["req"].as_u64().unwrap();
+                            if requests.len() == 3 {
+                                assert_eq!(v["data"], "1b5b43");
+                                serde_json::json!({"type":"ok","message":"done","req":req,"port":"COM7"})
+                            } else {
+                                assert_eq!(v["data"], "7f");
+                                requests.push(req);
+                                if requests.len() == 3 {
+                                    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+                                    for (index, req) in requests.iter().enumerate().rev() {
+                                        let response = serde_json::json!({
+                                            "type":if index == 1 { "error" } else { "ok" },
+                                            "message":"second rejected","req":req,"port":"COM7"
+                                        });
+                                        ws.send(Message::Text(response.to_string())).await.unwrap();
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        Some("ping") => serde_json::json!({"type":"pong"}),
+                        _ => continue,
+                    }
+                }
+                Message::Binary(frame) => {
+                    let (port, req, data) = ss_server::protocol::parse_write_frame(&frame).unwrap();
+                    assert_eq!(port, "COM7");
+                    assert_eq!(data, &[b'a' + requests.len() as u8]);
+                    requests.push(req.unwrap());
+                    if requests.len() < 3 {
+                        continue;
+                    }
+                    for (idx, req) in requests.iter().enumerate().rev() {
+                        let response = serde_json::json!({
+                            "type":if idx == 1 { "error" } else { "ok" },
+                            "message":"second rejected","req":req,"port":"COM7"
+                        });
+                        ws.send(Message::Text(response.to_string())).await.unwrap();
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            ws.send(Message::Text(reply.to_string())).await.unwrap();
+        }
+    });
+    let a = boot(false).await;
+    a.devices.update_registry(&[ss_core::RemoteDevice {
+        secure_port: None,
+        tls_only: false,
+        mac: None,
+        verify_http: false,
+        id: "bench-b".into(),
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        nickname: None,
+    }]);
+    a.devices.start();
+    let s = SessionId::next();
+    let key = "bench-b::COM7";
+    timeout(Duration::from_secs(3), async {
+        while a
+            .manager
+            .acquire(key.into(), SerialConfig::default(), s)
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut receipts = Vec::new();
+        for byte in if binary { b"abc" } else { b"\x7f\x7f\x7f" } {
+            let receipt = a
+                .manager
+                .enqueue_write_canonical(key.into(), vec![*byte].into())
+                .await
+                .unwrap();
+            assert!(receipt.pipelined);
+            receipts.push(receipt);
+        }
+        let right = if binary {
+            None
+        } else {
+            Some(a.manager.enqueue_write_canonical(key.into(), b"\x1b[C".to_vec().into()).await.unwrap())
+        };
+        for (idx, receipt) in receipts.into_iter().enumerate() {
+            let result = receipt.finish().await;
+            if idx == 1 {
+                assert!(result.unwrap_err().to_string().contains("second rejected"));
+            } else {
+                assert_eq!(result.unwrap(), 1);
+            }
+        }
+        if let Some(right) = right {
+            assert_eq!(right.finish().await.unwrap(), 3);
+        }
+    })
+    .await
+    .unwrap();
+    peer.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn transport_latency_held_arrows() {
+    let (_a, b, mut ws) = cascade_connection(Duration::from_millis(20)).await;
+    let mut expected = Vec::new();
+    let mut received = Vec::new();
+    let mut sent = Vec::new();
+    let mut samples = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(15));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let result = timeout(Duration::from_secs(8), async {
+        while samples.len() < 60 {
+            tokio::select! {
+                _ = tick.tick(), if sent.len() < 60 => {
+                    let key = if sent.len() < 30 { "\x1b[D" } else { "\x1b[C" };
+                    let payload = serde_json::json!({
+                        "action":"write", "port":"bench-b::COM7", "data":key, "encoding":"text"
+                    });
+                    expected.extend_from_slice(key.as_bytes());
+                    sent.push(std::time::Instant::now());
+                    ws.send(Message::Text(payload.to_string())).await.unwrap();
+                }
+                frame = ws.next() => {
+                    if let Message::Binary(bin) = frame.unwrap().unwrap() {
+                        let (key, data) = ss_server::protocol::parse_data_frame(&bin).unwrap();
+                        assert_eq!(key, "bench-b::COM7");
+                        received.extend_from_slice(data);
+                        assert!(expected.starts_with(&received));
+                        while samples.len() < received.len() / 3 {
+                            samples.push(sent[samples.len()].elapsed().as_micros());
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    close_cascade(ws, &b).await;
+    result.unwrap();
+    assert_eq!(received, expected);
+    let last = samples[59];
+    samples.sort_unstable();
+    println!(
+        "WS 40ms RTT held arrows us p50={} p95={} last={last}",
+        samples[29], samples[56]
+    );
+}

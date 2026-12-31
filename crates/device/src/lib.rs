@@ -12,6 +12,7 @@ pub mod device;
 pub mod device_links;
 pub mod discovery;
 pub mod endpoint;
+mod inbound;
 pub mod libraries;
 pub mod port_groups;
 pub mod port_meta_store;

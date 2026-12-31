@@ -13,6 +13,27 @@
 
 use std::io;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    Serial,
+    LocalSerial,
+    RepeatedKeys,
+    Ordered,
+}
+
+impl WriteMode {
+    pub fn pipeline(self, data: &[u8]) -> bool {
+        match self {
+            Self::Serial | Self::LocalSerial => false,
+            Self::Ordered => true,
+            Self::RepeatedKeys => matches!(
+                data,
+                b"\x7f" | b"\x08" | b"\x1b[3~" | b"\x1b[D" | b"\x1b[C" | b"\x1bOD" | b"\x1bOC"
+            ),
+        }
+    }
+}
+
 /// 端口 IO:全双工字节通道。
 pub trait PortIo: io::Read + io::Write + Send {
     /// Transports opt in explicitly. Relays must use a dedicated protected channel.
@@ -29,6 +50,14 @@ pub trait PortIo: io::Read + io::Write + Send {
     }
     /// 克隆一个共享同一底层流的句柄。
     fn try_clone(&self) -> io::Result<Box<dyn PortIo>>;
+
+    fn write_mode(&self) -> WriteMode {
+        WriteMode::Serial
+    }
+
+    fn submit_write(&self, _data: &[u8]) -> Option<tokio::sync::oneshot::Receiver<io::Result<()>>> {
+        None
+    }
 }
 
 /// 本地串口实现:包装 serialport 的同步串口。
@@ -65,6 +94,10 @@ impl PortIo for SerialPortIo {
     fn write_sensitive(&mut self, data: &[u8]) -> io::Result<()> {
         io::Write::write_all(self, data)
     }
+    fn write_mode(&self) -> WriteMode {
+        WriteMode::LocalSerial
+    }
+
     fn try_clone(&self) -> io::Result<Box<dyn PortIo>> {
         self.0
             .try_clone()

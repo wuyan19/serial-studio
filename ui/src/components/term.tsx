@@ -7,6 +7,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import type { Group, PaneHalf, ShortcutMap, TermInstance } from "../types";
 import type { PortAttempt } from "../store";
 import { copyText, displayPortName, readClipboardText } from "../lib";
+import { installCursorPreview } from "../cursor-preview";
 import { installSelectionCopy } from "../term-selection";
 import { getTheme, subscribe, themeDefOf, type Theme } from "../theme";
 import { getFontSize, subscribeFont, zoomIn, zoomOut, resetFontSize } from "../term-font";
@@ -71,12 +72,16 @@ export function TermView({
   const containerRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const cursorPreview = useRef<ReturnType<typeof installCursorPreview> | null>(null);
   /** 右键菜单锚点(null = 关闭)。坐标为 viewport 系,ContextMenu 组件 fixed 定位直接用。 */
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   // 断开态 + 重连回调经 ref:customKeyEventHandler 在 [port] effect 内,直接闭包 props 会 stale
   const disconnectedRef = useRef(disconnected ?? false);
   const onReconnectRef = useRef(onReconnect);
-  useEffect(() => { disconnectedRef.current = disconnected ?? false; }, [disconnected]);
+  useEffect(() => {
+    disconnectedRef.current = disconnected ?? false;
+    if (disconnected) cursorPreview.current?.reset();
+  }, [disconnected]);
   useEffect(() => { onReconnectRef.current = onReconnect; }, [onReconnect]);
   // onResize 同理:fit 触发点分散(挂载/字体就绪/RO),ref 防闭包 stale
   const onResizeRef = useRef(onResize);
@@ -162,22 +167,21 @@ export function TermView({
     termRef.current = term;
     onReady({ term, fit, search });
     const stopSelectionCopy = installSelectionCopy(term, container);
+    const preview = installCursorPreview(term);
+    cursorPreview.current = preview;
     const disposable = term.onData((data) => {
       if (disconnectedRef.current) return;
       // 任何输入(字符/回车/退格/控制序列)都回到底部：onData 只在真正产生待发送数据时触发，
       // 单独修饰键不会到这里，故在此滚底不会重现 scrollOnUserInput=true 的"按 Ctrl 误跳"。
       // 滚到底后设备回显到达会自然跟随。
-      term.scrollToBottom();
+      if (term.buffer.active.viewportY !== term.buffer.active.baseY) term.scrollToBottom();
       onWrite(port, data);
+      preview.input(data);
     });
-    const timer = setTimeout(() => {
-      try {
-        fitAndReport();
-        if (focused) term.focus();
-      } catch {
-        /* 容器未可见 */
-      }
-    }, 50);
+    if (focused) term.focus();
+    const timer = requestAnimationFrame(() => {
+      if (container.isConnected && container.clientWidth > 0) fitAndReport();
+    });
     // Web 字体(Plex Mono)晚于终端就位时,字符格尺寸随重测改变而容器尺寸不变——
     // RO 不触发、xterm 也不自动 refit,终端会以旧格尺寸的高度溢出容器(曾盖住底部通道条)。
     // 字体批次就位后补一次 fit;alive 防卸载后迟到回调。
@@ -195,7 +199,9 @@ export function TermView({
     return () => {
       alive = false;
       document.fonts?.removeEventListener("loadingdone", refit);
-      clearTimeout(timer);
+      cancelAnimationFrame(timer);
+      cursorPreview.current = null;
+      preview.dispose();
       disposable.dispose();
       stopSelectionCopy();
       term.dispose();

@@ -162,6 +162,7 @@ async fn open_returns_acquired_and_attach_shows_holders() {
     send_text(&mut a, r#"{"action":"close","port":"COM7"}"#).await;
     send_text(&mut b, r#"{"action":"close","port":"COM7"}"#).await;
     let _ = recv_until(&mut a, "\"type\":\"ok\"").await;
+    let _ = recv_until(&mut b, "\"type\":\"ok\"").await;
 }
 
 #[tokio::test]
@@ -526,4 +527,30 @@ async fn force_close_kicks_with_message_keeps_connection_and_allows_reopen() {
     // 清理:close(末位 teardown 退出读线程)
     send_text(&mut a, r#"{"action":"close","port":"COM7"}"#).await;
     let _ = recv_until(&mut a, "\"type\":\"ok\"").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_writes_stay_between_open_and_close() {
+    let (url, manager, _) = boot().await;
+    let mut ws = tokio_tungstenite::connect_async(url).await.unwrap().0;
+    let messages = [
+        r#"{"action":"open","port":"COM7","req":1}"#,
+        r#"{"action":"write","port":"local::COM7","data":"a","req":2}"#,
+        r#"{"action":"write","port":"COM7","data":"bc","req":3}"#,
+        r#"{"action":"close","port":"COM7","req":4}"#,
+    ];
+    for message in messages {
+        ws.feed(Message::Text(message.into())).await.unwrap();
+    }
+    ws.flush().await.unwrap();
+    for (i, expected) in ["acquired", "accepted 1 bytes", "accepted 2 bytes", "closed"]
+        .iter()
+        .enumerate()
+    {
+        let reply = recv_until(&mut ws, "\"req\"").await;
+        assert!(reply.contains(expected), "{reply}");
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["req"], i + 1);
+    }
+    assert!(!manager.is_open("COM7").await);
 }

@@ -12,11 +12,15 @@ class Socket {
   readyState = 0;
   binaryType = "";
   sent: Array<Record<string, unknown>> = [];
+  frames: Uint8Array[] = [];
   onopen?: () => void;
   onclose?: () => void;
   onmessage?: (event: { data: string }) => void;
   constructor(_url: string) { Socket.instances.push(this); }
-  send(data: string) { this.sent.push(JSON.parse(data)); }
+  send(data: string | Uint8Array) {
+    if (typeof data === "string") this.sent.push(JSON.parse(data));
+    else this.frames.push(data);
+  }
   open() { this.readyState = 1; this.onopen?.(); }
   close() { this.readyState = 3; this.onclose?.(); }
   receive(message: unknown) { this.onmessage?.({ data: JSON.stringify(message) }); }
@@ -35,6 +39,7 @@ describe("shared configuration transports", () => {
     Socket.instances = [];
   });
   afterEach(async () => {
+    await vi.dynamicImportSettled();
     await Promise.all(transports.map((transport) => transport.dispose()));
     transports.length = 0;
     clearMocks();
@@ -104,6 +109,72 @@ describe("shared configuration transports", () => {
     socket.receive({ type: "ssh_resolved", request_id: "1", ips: ["192.0.2.1"] });
     await expect(first).resolves.toEqual(["192.0.2.1"]);
     await expect(second).resolves.toEqual(["::1"]);
+  });
+
+  it("orders desktop writes and combines input held behind an IPC call", async () => {
+    const calls: string[] = [];
+    let resume!: () => void;
+    const first = new Promise<void>((resolve) => { resume = resolve; });
+    mockIPC(async (cmd, args) => {
+      if (cmd === "write_port") {
+        const { port, data } = args as { port: string; data: string };
+        calls.push(port + data);
+        if (data === "a") await first;
+      }
+      if (cmd === "close_port_stream") calls.push("close");
+    }, { shouldMockEvents: true });
+    const transport = new LocalTransport();
+    transports.push(transport);
+    const writes = ["a", "b", "串口", "\r"].map((s) => transport.write("A", s));
+    await transport.write("B", "z");
+    expect(calls).toEqual(["Aa", "Bz"]);
+    const close = transport.close("A");
+    resume();
+    await Promise.all([...writes, close]);
+    expect(calls).toEqual(["Aa", "Bz", "Ab串口\r", "close"]);
+  });
+
+  it("does not replay queued desktop input after disposal", async () => {
+    const sent: string[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    mockIPC(async (cmd, args) => {
+      if (cmd !== "write_port") return;
+      sent.push((args as { data: string }).data);
+      await held;
+    }, { shouldMockEvents: true });
+    const transport = new LocalTransport();
+    const first = transport.write("A", "a");
+    const second = transport.write("A", "b");
+    await vi.advanceTimersByTimeAsync(0);
+    transport.dispose();
+    release();
+    await Promise.all([first, second]);
+    expect(sent).toEqual(["a"]);
+  });
+
+  it("uses binary writes only on the socket advertising support", async () => {
+    const { transport, socket } = remote();
+    const data = "输入\x00\x1b[1m";
+    await transport.write("remote::串口", data);
+    expect(socket.sent).toEqual([{ action: "write", port: "串口", data, encoding: "text" }]);
+    socket.receive({ type: "version", binary_write_v1: true });
+    await transport.write("remote::串口", data);
+    const encoder = new TextEncoder();
+    expect([...socket.frames[0]]).toEqual([6, ...encoder.encode("串口"), ...new Array(8).fill(0), ...encoder.encode(data)]);
+    await transport.write("x".repeat(256), data);
+    expect(socket.sent[1].action).toBe("write");
+    socket.close();
+    const onError = vi.fn();
+    transport.onError(onError);
+    await transport.write("remote::串口", "stale");
+    expect(onError).toHaveBeenCalledOnce();
+    await vi.advanceTimersToNextTimerAsync();
+    const next = Socket.instances[1];
+    next.open();
+    await transport.write("remote::串口", "fresh");
+    expect(next.frames).toHaveLength(0);
+    expect(next.sent).toEqual([{ action: "write", port: "串口", data: "fresh", encoding: "text" }]);
   });
 
   it("rejects SSH opens interrupted during WebSocket handshake and allows retry", async () => {

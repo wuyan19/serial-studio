@@ -1417,3 +1417,55 @@ async fn unbound_connection_never_consults_discovery() {
     assert!(notices.try_recv().is_err());
     assert_silent(&guard, "未绑定").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn transport_latency_ssh() {
+    ensure_test_config_dir();
+    let (host, port) = spawn_echo_ssh_server().await;
+    let mgr = Arc::new(SshManager::empty());
+    mgr.update_registry(vec![record("bench", &host, port)]);
+    trust(&mgr, "bench").await;
+    let bus = Arc::new(EventBus::new(256));
+    let mut events = bus.subscribe();
+    let devices = Arc::new(ss_server::device::DeviceClientManager::empty(
+        tokio::sync::broadcast::channel(16).0,
+        "inst-ssh-bench",
+    ));
+    let manager = SerialManager::new(
+        bus,
+        Arc::new(ss_server::device::CompositeOpener::new(devices, mgr)),
+    );
+    let key = "bench::shell";
+    let session = ss_core::SessionId::next();
+    manager
+        .acquire(key.into(), SerialConfig::default(), session)
+        .await
+        .unwrap();
+    let mut samples = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        for i in 0..220 {
+            let byte = b'a' + (i % 26) as u8;
+            let start = std::time::Instant::now();
+            manager.write(key.into(), vec![byte].into()).await.unwrap();
+            while let Ok(event) = events.recv().await {
+                if let ss_core::SerialEvent::DataReceived { data, .. } = event {
+                    assert_eq!(data.as_slice(), &[byte]);
+                    if i >= 20 {
+                        samples.push(start.elapsed().as_micros());
+                    }
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    manager.release(key, session).await.unwrap();
+    result.unwrap();
+    assert_eq!(samples.len(), 200);
+    samples.sort_unstable();
+    println!(
+        "SSH echo us p50={} p95={} p99={}",
+        samples[99], samples[189], samples[197]
+    );
+}

@@ -1018,14 +1018,30 @@ async fn capture_end(
 #[tauri::command]
 async fn write_port(
     state: tauri::State<'_, AppState>,
+    window: tauri::Window,
     port: String,
     data: String,
 ) -> Result<usize, String> {
-    state
+    let key = state.manager.canon_key(&port);
+    let len = data.len();
+    let receipt = state
         .manager
-        .write(port, bytes::Bytes::from(data.into_bytes()))
+        .enqueue_write_canonical(key, bytes::Bytes::from(data.into_bytes()))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !receipt.pipelined {
+        return receipt.finish().await.map_err(|e| e.to_string());
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = receipt.finish().await {
+            let _ = window.emit_to(
+                window.label(),
+                "serial-error",
+                serde_json::json!({ "message": format!("{port}: {error}") }),
+            );
+        }
+    });
+    Ok(len)
 }
 
 #[tauri::command]
@@ -1272,7 +1288,7 @@ fn spawn_event_emitter(
     let app_script = app.clone(); // 第三个 spawn（script_bus）用
     let app_dev = app.clone(); // 第四个 spawn（device_bus）用
     let app_address = app.clone(); // 地址找回通知 spawn 用
-    let mut rx = event_bus.subscribe();
+    let mut rx = event_bus.subscribe_batched();
     tauri::async_runtime::spawn(async move {
         // 主事件流必须容忍 Lagged(broadcast 积压丢弃后 continue)——while-let-Ok 写法
         // 一次 Lagged 即永久退出,本地桌面 UI 从此收不到任何串口数据(预存在坑,

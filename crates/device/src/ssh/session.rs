@@ -163,6 +163,7 @@ async fn connect_ssh<H: client::Handler<Error = russh::Error> + Send + 'static>(
 
 fn client_config(record: &SshHostRecord) -> Arc<client::Config> {
     let mut config = client::Config {
+        nodelay: true,
         inactivity_timeout: None,
         ..Default::default()
     };

@@ -1,5 +1,5 @@
 import type { AddressNotice, Macro, PortInfo, Script, SerialConfig, SshHost, SshOpenError } from "./types";
-import { Channel } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { getMode, getRemoteFromUrl, loadConn, tauriInvoke } from "./lib";
 import type { PortGroupsOperation, PortGroupsSnapshot } from "./port-groups";
 import type { LibraryChanges, LibraryKind, LibrarySnapshot } from "./library-protocol";
@@ -115,11 +115,25 @@ export interface Transport {
   dispose(): void;
 }
 
+const wireEncoder = new TextEncoder();
+const portDecoder = new TextDecoder();
+
+function binaryWrite(port: string, data: string): Uint8Array | null {
+  const name = wireEncoder.encode(port);
+  if (!name.length || name.length > 255) return null;
+  const payload = wireEncoder.encode(data);
+  const frame = new Uint8Array(9 + name.length + payload.length);
+  frame[0] = name.length;
+  frame.set(name, 1);
+  frame.set(payload, 9 + name.length);
+  return frame;
+}
+
 /** 解 Binary 数据帧：`[port_len:u8][port UTF-8][data]`。data 为零拷贝视图，直接喂 xterm。 */
 function decodeDataFrame(buf: ArrayBuffer): { port: string; data: Uint8Array } {
   const bytes = new Uint8Array(buf);
   const portLen = bytes[0];
-  const port = new TextDecoder().decode(bytes.subarray(1, 1 + portLen));
+  const port = portDecoder.decode(bytes.subarray(1, 1 + portLen));
   const data = bytes.subarray(1 + portLen);
   return { port, data };
 }
@@ -279,6 +293,7 @@ export class RemoteTransport extends TransportEventBase implements Transport {
    *  透传——此前无条件剥首段,web 形态的 SSH 端口 open 会打到裸名上查无此口)。 */
   private ownerId: string;
   private ws!: WebSocket;
+  private binaryWriteV1 = false;
   /** open 回复按 port 路由：并发 open（重连后重放多端口）各取各的回复，不串台。
    *  旧实现是单槽，并发 open 时后写覆盖前写 → 只末个 caller 拿到结果、其余 Promise 永悬。 */
   private openResolvers = new Map<string, Controller<AcquiredResult>>();
@@ -324,6 +339,7 @@ export class RemoteTransport extends TransportEventBase implements Transport {
     const ws = new WebSocket(`${this.secure ? "wss" : "ws"}://${host}:${this.portNum}/ws?access_ui=1`);
     ws.binaryType = "arraybuffer"; // 数据帧 Binary，控制帧 Text
     this.ws = ws;
+    this.binaryWriteV1 = false;
     this.openPromise = new Promise<void>((resolve) => { this.openResolve = resolve; });
     this.wire(ws);
   }
@@ -450,6 +466,7 @@ export class RemoteTransport extends TransportEventBase implements Transport {
           );
           break;
         case "version":
+          this.binaryWriteV1 = msg.binary_write_v1 === true;
           if (this.versionController) {
             this.versionController.resolve({ version: msg.version, enableScripting: !!msg.enable_scripting });
             this.versionController = null;
@@ -678,7 +695,14 @@ export class RemoteTransport extends TransportEventBase implements Transport {
     throw new Error("强制关闭仅本地可用");
   }
   async write(port: string, data: string) {
-    await this.send(JSON.stringify({ action: "write", port: this.wireName(port), data, encoding: "text" }));
+    const ws = this.ws;
+    if (this.closed || ws.readyState !== WebSocket.OPEN) {
+      this.handlers.error.forEach((cb) => cb("连接已断开，输入未发送"));
+      return;
+    }
+    const wire = this.wireName(port);
+    const frame = this.binaryWriteV1 ? binaryWrite(wire, data) : null;
+    ws.send(frame ?? JSON.stringify({ action: "write", port: wire, data, encoding: "text" }));
   }
   async runMacro(name: string, port: string, macro: Macro, runId: string) {
     await this.send(JSON.stringify({ action: "run_macro", name, port: this.wireName(port), macro, run_id: runId }));
@@ -796,6 +820,7 @@ export class LocalTransport extends TransportEventBase implements Transport {
   private disposed = false;
   /** per-port 字节流通道。Channel 无需 unlisten，关闭走 close_port_stream 摘除。 */
   private streamChannels = new Map<string, Channel<ArrayBuffer>>();
+  private inputs = new Map<string, { queued: string; done: Promise<void> }>();
   private configurationEventsReady: Promise<void>;
   private eventsReady: Promise<void>;
   private cleanup?: Promise<void>;
@@ -834,10 +859,14 @@ export class LocalTransport extends TransportEventBase implements Transport {
       // 数据走 per-port Channel 直传（open 时建），不再 listen("serial-data")。
       await on<string>("serial-opened", (e) =>
         this.handlers.opened.forEach((cb) => cb(e.payload)));
-      await on<string>("serial-closed", (e) =>
-        this.handlers.closed.forEach((cb) => cb(e.payload)));
-      await on<string>("serial-disconnected", (e) =>
-        this.handlers.disconnected.forEach((cb) => cb(e.payload)));
+      await on<string>("serial-closed", (e) => {
+        this.inputs.delete(e.payload);
+        this.handlers.closed.forEach((cb) => cb(e.payload));
+      });
+      await on<string>("serial-disconnected", (e) => {
+        this.inputs.delete(e.payload);
+        this.handlers.disconnected.forEach((cb) => cb(e.payload));
+      });
       await on<{ port: string; holders: number }>("serial-holders", (e) =>
         this.handlers.holders.forEach((cb) => cb(e.payload.port, e.payload.holders)));
       await on<{ message: string }>("serial-error", (e) =>
@@ -913,6 +942,7 @@ export class LocalTransport extends TransportEventBase implements Transport {
       const bytes = new Uint8Array(buf);
       this.handlers.data.forEach((cb) => cb(port, bytes));
     };
+    this.inputs.delete(port);
     this.streamChannels.set(port, chan);
     // 后端返回 AcquireResult 枚举：{kind:"opened"|"attached",config,holders,resolved}
     // (resolved=服务端解析后的 map 键;本地 UI 恒传真键,resolved≈port,此处不用)
@@ -937,6 +967,7 @@ export class LocalTransport extends TransportEventBase implements Transport {
   }
   async close(port: string) {
     try {
+      await this.inputs.get(port)?.done;
       await tauriInvoke("close_port_stream", { port });
     } finally {
       this.streamChannels.delete(port);
@@ -946,11 +977,38 @@ export class LocalTransport extends TransportEventBase implements Transport {
     await tauriInvoke("set_port_alias", { port, alias });
   }
   async forceClose(port: string) {
+    this.inputs.delete(port);
     await tauriInvoke("force_close_port", { port });
     this.streamChannels.delete(port); // 后端 PortClosed 已摘，前端同步清引用
   }
-  async write(port: string, data: string) {
-    await tauriInvoke("write_port", { port, data });
+  write(port: string, data: string): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const active = this.inputs.get(port);
+    if (active) {
+      if (active.queued.length + data.length > 1024 * 1024) {
+        this.handlers.error.forEach((cb) => cb("输入队列已满，本次输入未发送"));
+        return Promise.resolve();
+      }
+      active.queued += data;
+      return active.done;
+    }
+    const input = { queued: "", done: Promise.resolve() };
+    this.inputs.set(port, input);
+    input.done = (async () => {
+      try {
+        do {
+          await invoke("write_port", { port, data });
+          if (this.inputs.get(port) !== input) break;
+          data = input.queued;
+          input.queued = "";
+        } while (data.length > 0);
+      } catch (error) {
+        if (!this.disposed) this.handlers.error.forEach((cb) => cb(String(error)));
+      } finally {
+        if (this.inputs.get(port) === input) this.inputs.delete(port);
+      }
+    })();
+    return input.done;
   }
   async runMacro(name: string, port: string, macro: Macro, runId: string) {
     await tauriInvoke("run_macro", { name, port, macro, runId });
@@ -1029,6 +1087,7 @@ export class LocalTransport extends TransportEventBase implements Transport {
     this.pendingUnlisten = this.unlisten.splice(0).map((fn) => this.unregister(fn));
     // 不调 close_port_stream：保持“端口随窗口 Destroyed 释放”的现有语义。
     // 仅清前端引用；后端通道由 Destroyed 的 remove_window 兜底。
+    this.inputs.clear();
     this.streamChannels.clear();
     // 先等两个注册流程退出，再等待包括晚到监听在内的所有注销请求。
     this.cleanup = Promise.allSettled([this.eventsReady, this.configurationEventsReady])

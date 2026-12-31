@@ -49,15 +49,104 @@ impl EventBus {
         self.sender.subscribe()
     }
 
+    pub fn subscribe_batched(&self) -> BatchedEvents {
+        BatchedEvents {
+            rx: self.subscribe(),
+            pending: None,
+        }
+    }
+
     /// 发布事件给所有订阅者。无订阅者时静默丢弃。
     pub fn publish(&self, event: SerialEvent) {
         let _ = self.sender.send(event);
     }
 }
 
+pub struct BatchedEvents {
+    rx: broadcast::Receiver<SerialEvent>,
+    pending: Option<Result<SerialEvent, broadcast::error::RecvError>>,
+}
+
+impl BatchedEvents {
+    pub async fn recv(&mut self) -> Result<SerialEvent, broadcast::error::RecvError> {
+        use broadcast::error::{RecvError, TryRecvError};
+        let mut event = match self.pending.take() {
+            Some(result) => result?,
+            None => self.rx.recv().await?,
+        };
+        if let SerialEvent::DataReceived { port, data } = &mut event {
+            const MAX_BYTES: usize = 64 * 1024;
+            for _ in 1..256 {
+                if data.len() >= MAX_BYTES {
+                    break;
+                }
+                let next = match self.rx.try_recv() {
+                    Ok(next) => next,
+                    Err(TryRecvError::Lagged(n)) => {
+                        self.pending = Some(Err(RecvError::Lagged(n)));
+                        break;
+                    }
+                    Err(TryRecvError::Closed | TryRecvError::Empty) => break,
+                };
+                if let SerialEvent::DataReceived {
+                    port: key,
+                    data: chunk,
+                } = &next
+                {
+                    if port == key && data.len() + chunk.len() <= MAX_BYTES {
+                        data.extend_from_slice(chunk);
+                        continue;
+                    }
+                }
+                self.pending = Some(Ok(next));
+                break;
+            }
+        }
+        Ok(event)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunk(port: &str, data: Vec<u8>) -> SerialEvent {
+        SerialEvent::DataReceived {
+            port: port.into(),
+            data,
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_preserves_ports_lifecycle_and_size_limit() {
+        let bus = EventBus::new(512);
+        let mut rx = bus.subscribe_batched();
+        for byte in 0..=255 {
+            bus.publish(chunk("a", vec![byte]));
+        }
+        bus.publish(chunk("b", vec![1; 60000]));
+        bus.publish(chunk("b", vec![2; 6000]));
+        bus.publish(SerialEvent::PortClosed { port: "b".into() });
+        bus.publish(chunk("b", vec![3]));
+        for (key, expected) in [
+            ("a", (0..=255).collect()),
+            ("b", vec![1; 60000]),
+            ("b", vec![2; 6000]),
+        ] {
+            let SerialEvent::DataReceived { port, data } = rx.recv().await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(port, key);
+            assert_eq!(data, expected);
+        }
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            SerialEvent::PortClosed { .. }
+        ));
+        assert!(
+            matches!(rx.recv().await.unwrap(), SerialEvent::DataReceived { data, .. } if data == [3])
+        );
+    }
 
     #[tokio::test]
     async fn publish_subscribe() {

@@ -68,6 +68,9 @@ pub(super) async fn serve(
                 let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
                     continue;
                 };
+                if let Err(error) = stream.set_nodelay(true) {
+                    tracing::warn!("HTTPS TCP_NODELAY: {error}");
+                }
                 let acceptor = acceptor.borrow().clone();
                 let app = app.clone();
                 connections.spawn(async move {
