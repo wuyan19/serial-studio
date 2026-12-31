@@ -415,9 +415,8 @@ impl SshManager {
             if let Some(rec) = list.iter_mut().find(|r| r.id == host_id) {
                 if let Some(ep) = rec.endpoints.iter_mut().find(|e| e.name == name) {
                     ep.alias = trimmed.clone();
-                    if list.iter().any(|r|matches!(r.auth,SshAuthRecord::Password{..})){return Err("请先迁移 SSH 登录密码".into())}
                     store::validate_file()?;
-                    store::save(&list)?;
+                    managed::save_registry(&list)?;
                     *self.registry.lock().unwrap() = list;
                     return Ok(true);
                 }

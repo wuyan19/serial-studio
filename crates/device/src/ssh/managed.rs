@@ -141,7 +141,7 @@ fn commit(old: &[Host], mut hosts: Vec<Host>, verified: Option<&str>) -> Result<
             match &mut r.auth {
                 Auth::Password { password } if password.is_empty() => {
                     r.auth = previous
-                        .filter(|p| matches!(p.auth, Auth::Credential { .. }))
+                        .filter(|p| matches!(p.auth, Auth::Credential { .. } | Auth::Password { .. }))
                         .ok_or("请先核验主机指纹并设置登录密码")?
                         .auth
                         .clone();
@@ -166,7 +166,7 @@ fn commit(old: &[Host], mut hosts: Vec<Host>, verified: Option<&str>) -> Result<
                 _ => {}
             }
         }
-        store::save(&hosts)
+        save_registry(&hosts)
     })();
     if let Err(err) = result {
         fresh.iter().for_each(discard);
@@ -187,32 +187,64 @@ fn commit(old: &[Host], mut hosts: Vec<Host>, verified: Option<&str>) -> Result<
 
 pub(super) fn load() -> Vec<Host> {
     let _edit = EDIT.lock().unwrap();
-    let hosts = store::load();
-    if !hosts
-        .iter()
-        .any(|r| matches!(r.auth, Auth::Password { .. }))
-    {
-        return upgrade(hosts);
+    let hosts = upgrade(store::load());
+    let pending = hosts.iter().filter(|r| matches!(r.auth, Auth::Password { .. })).count();
+    if pending > 0 {
+        tracing::warn!(pending, "部分 SSH 旧密码未迁移，已禁用对应登录。请检查主机指纹和系统凭据库");
     }
-    match commit(&hosts, hosts.clone(), None) {
-        Ok(saved) => upgrade(saved),
-        Err(_) => {
-            tracing::error!("SSH 密码迁移失败，已禁用旧密码。检查凭据库和主机指纹");
-            summary_legacy(hosts)
+    hosts
+}
+
+// An empty Password in memory stands for a disabled, pending legacy login.
+// Preserve its disk value only for the exact same device and account.
+pub(super) fn save_registry(hosts: &[Host]) -> Result<(), String> {
+    if !hosts.iter().any(|r| matches!(r.auth, Auth::Password { .. })) {
+        return store::save(hosts);
+    }
+    let mut disk = store::load();
+    let mut output = hosts.to_vec();
+    let result = (|| {
+        for r in &mut output {
+            if !matches!(r.auth, Auth::Password { .. }) {
+                continue;
+            }
+            let original = disk
+                .iter_mut()
+                .find(|o| same(o, r))
+                .filter(|o| matches!(o.auth, Auth::Password { .. }))
+                .ok_or("旧 SSH 密码记录已变化，请重新加载")?;
+            std::mem::swap(&mut r.auth, &mut original.auth);
         }
-    }
+        store::save(&output)
+    })();
+    summary_legacy(output);
+    summary_legacy(disk);
+    result
 }
 
 // Persist the new index and SSH references before removing legacy Windows entries.
 // On failure the old binding remains usable. Never infer sharing from equal secrets.
-fn upgrade(hosts: Vec<Host>) -> Vec<Host> {
+fn upgrade(mut hosts: Vec<Host>) -> Vec<Host> {
     use ss_credentials::{Purpose, SensitiveInput};
     let Ok(reg) = vault::registry() else {
-        return hosts;
+        return summary_legacy(hosts);
     };
+    // Strip plaintext before cloning or returning the registry, even on rollback.
+    let passwords = hosts
+        .iter_mut()
+        .map(|r| match &mut r.auth {
+            Auth::Password { password } => Some(Zeroizing::new(std::mem::take(password))),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut ids = std::collections::HashSet::new();
+    if hosts.iter().any(|r| r.id.is_empty() || !ids.insert(&r.id)) {
+        tracing::error!("SSH 设备 ID 无效或重复，已暂停密码迁移");
+        return hosts;
+    }
     let mut next = hosts.clone();
     let mut created = vec![];
-    for r in &mut next {
+    for (r, mut password) in next.iter_mut().zip(passwords) {
         let Ok(fp) = vault::fingerprint(r) else {
             continue;
         };
@@ -223,14 +255,19 @@ fn upgrade(hosts: Vec<Host>) -> Vec<Host> {
         } = &r.auth
         {
             if fingerprint == &fp {
-                sources.push((credential_id.clone(), Purpose::Login, "登录"))
+                sources.push((Some(credential_id.clone()), Purpose::Login, "登录"))
             }
+        } else if password.is_some() {
+            sources.push((None, Purpose::Login, "登录"));
         }
         if r.sudo.is_none() {
-            sources.push(("sudo".into(), Purpose::Sudo, "sudo"))
+            sources.push((Some("sudo".into()), Purpose::Sudo, "sudo"))
         }
         for (key, purpose, label) in sources {
-            let Ok(mut raw) = vault::read(r, &fp, &key) else {
+            let Some(mut raw) = (match &key {
+                Some(key) => vault::read(r, &fp, key).ok(),
+                None => password.take(),
+            }) else {
                 continue;
             };
             let Ok(secret) = SensitiveInput::new(std::mem::take(&mut raw)) else {
@@ -253,6 +290,12 @@ fn upgrade(hosts: Vec<Host>) -> Vec<Host> {
             ) else {
                 continue;
             };
+            if !reg.resolve_for(&row.id, purpose).is_ok_and(|stored| {
+                stored.into_protected().as_str() == secret.into_protected().as_str()
+            }) {
+                let _ = reg.delete(&row.id);
+                continue;
+            }
             created.push((row.id.clone(), r.clone(), fp.clone(), key));
             if purpose == Purpose::Login {
                 r.auth = Auth::Shared {
@@ -270,13 +313,14 @@ fn upgrade(hosts: Vec<Host>) -> Vec<Host> {
     if created.is_empty() {
         return hosts;
     }
-    if store::save(&next).is_err() {
+    if save_registry(&next).is_err() {
         for (id, _, _, _) in created {
             let _ = reg.delete(&id);
         }
         return hosts;
     }
     for (_, r, fp, key) in created {
+        let Some(key) = key else { continue };
         if vault::remove(&r, &fp, &key).is_err() {
             tracing::warn!("旧 SSH 凭据清理失败")
         }

@@ -88,6 +88,51 @@ async fn call(state: &AppState, session: &str, name: &str, args: Value) -> Value
 }
 
 #[tokio::test]
+async fn mixed_legacy_passwords_migrate_independently_and_retry() {
+    let _lock = TEST_LOCK.lock().await;
+    let dir = std::env::temp_dir().join(format!("ss-mixed-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("SERIAL_STUDIO_CONFIG_DIR", &dir);
+    let file = dir.join("ssh_hosts.json");
+    let first = Uuid::new_v4().to_string();
+    let pending = Uuid::new_v4().to_string();
+    let host = |id: &str, password: &str| json!({
+        "id": id, "host": id, "port": 22, "username": "test",
+        "auth": {"type": "password", "password": password}
+    });
+    let legacy = [host("ready", &first), host("pending", &pending), host("empty", "")];
+    std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    ssh::store::remember_fingerprint("ready", 22, "SHA256:first").unwrap();
+    let state = ss_server::create_state();
+    let mut saved = state.ssh.registry_snapshot();
+    assert!(matches!(saved[0].auth, SshAuthRecord::Shared { .. }));
+    assert!(matches!(&saved[1].auth, SshAuthRecord::Password { password } if password.is_empty()));
+    assert!(!serde_json::to_string(&saved).unwrap().contains(&pending));
+    let mut changed = saved.clone();
+    changed[1].username = "other".into();
+    assert!(ssh::managed::save(&state.ssh, changed, true, None).is_err());
+    saved[0].nickname = Some("renamed".into());
+    ssh::managed::save(&state.ssh, saved.clone(), true, None).unwrap();
+    assert!(state.ssh.set_ssh_alias("ready", "shell", Some("alias".into())).unwrap());
+    saved = state.ssh.registry_snapshot();
+    let disk = std::fs::read_to_string(&file).unwrap();
+    assert!(!disk.contains(&first) && disk.contains(&pending));
+    ssh::store::remember_fingerprint("pending", 22, "SHA256:second").unwrap();
+    let retried = ss_server::create_state().ssh.registry_snapshot();
+    assert_eq!(retried[0], saved[0]);
+    let reg = ss_credentials::Registry::new(dir.clone());
+    assert_eq!(reg.list().unwrap().len(), 2);
+    for (r, expected) in retried.iter().zip([first, pending]) {
+        let SshAuthRecord::Shared { credential_id, .. } = &r.auth else { panic!() };
+        let secret = reg.resolve_for(credential_id, ss_credentials::Purpose::Login).unwrap();
+        assert!(secret.into_protected().as_str() == expected);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains(&expected));
+        reg.delete(credential_id).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn vault_migration_approval_and_echo_isolation() {
     let _lock = TEST_LOCK.lock().await;
     let dir = std::env::temp_dir().join(format!("ss-vault-{}", Uuid::new_v4()));
