@@ -36,6 +36,11 @@ impl WriteMode {
 
 /// 端口 IO:全双工字节通道。
 pub trait PortIo: io::Read + io::Write + Send {
+    /// 在关闭或任务取消时唤醒挂起的 I/O，不能依赖读线程持有的锁。
+    fn shutdown_hook(&self) -> Option<Box<dyn FnOnce() + Send + Sync>> {
+        None
+    }
+
     /// Transports opt in explicitly. Relays must use a dedicated protected channel.
     fn supports_sensitive(&self) -> bool {
         false

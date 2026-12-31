@@ -68,11 +68,14 @@ pub struct PortHandle {
     pub physical: Option<PhysicalLayer>,
 }
 
-struct StopReader(Arc<AtomicBool>);
+struct StopReader(Arc<AtomicBool>, Option<Box<dyn FnOnce() + Send + Sync>>);
 
 impl Drop for StopReader {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+        if let Some(cancel) = self.1.take() {
+            cancel();
+        }
     }
 }
 
@@ -95,6 +98,7 @@ pub async fn run(
     // 读/写分离：try_clone 复制一份给 write，两个独立 Mutex 不互斥。
     let supported = port.supports_sensitive();
     let mode = port.write_mode();
+    let stop_reader = StopReader(quit.clone(), port.shutdown_hook());
     let write_port_raw = port.try_clone();
     let read_port = Arc::new(std::sync::Mutex::new(port));
     let write_port = match write_port_raw {
@@ -126,7 +130,6 @@ pub async fn run(
     let disconnect_tx_read = disconnect_tx.clone();
     let instance_read = instance;
     let (wake_reader, wake) = std::sync::mpsc::sync_channel(1);
-    let _stop_reader = StopReader(quit.clone());
     let shared_handle = Arc::ptr_eq(&read_port, &write_port);
     enum SerialWrite {
         Write(Bytes, oneshot::Sender<Result<usize, SerialError>>),
@@ -345,8 +348,8 @@ pub async fn run(
         drop(writer);
         let _ = handle.await;
     }
+    drop(stop_reader);
     if !read_handle.is_finished() {
-        quit.store(true, Ordering::Relaxed);
         let _ = wake_reader.try_send(());
         let _ = tokio::time::timeout(Duration::from_millis(500), read_handle).await;
     }

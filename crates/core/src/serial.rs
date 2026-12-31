@@ -1,13 +1,22 @@
-//! serialport 适配层：配置枚举 → serialport 类型，打开/列举。
-//!
-//! 这一层是 core 与 serialport 库的唯一接触点。本地串口后端的实现细节都在这里,
-//! 对外以 [`crate::port_io::PortIo`] 形态交付。
+//! 本地串口打开与列举。Windows 使用原生 Overlapped I/O，
+//! 其他平台使用 serialport，同样通过 [`crate::port_io::PortIo`] 交付。
 
 use crate::error::SerialError;
-use crate::port_io::{PortIo, SerialPortIo};
+use crate::port_io::PortIo;
+#[cfg(not(windows))]
+use crate::port_io::SerialPortIo;
 use crate::types::{DataBits, FlowControl, Parity, SerialConfig, StopBits};
 
+#[cfg(windows)]
+mod overlapped;
+
+#[cfg(windows)]
+pub fn open(name: &str, config: &SerialConfig) -> Result<Box<dyn PortIo>, SerialError> {
+    overlapped::open(name, config).map_err(|e| convert_open_error(name, e.into()))
+}
+
 /// 打开串口（同步阻塞，调用方应在 spawn_blocking 中调用）。
+#[cfg(not(windows))]
 pub fn open(name: &str, config: &SerialConfig) -> Result<Box<dyn PortIo>, SerialError> {
     serialport::new(name, config.baud_rate)
         .data_bits(to_data_bits(config.data_bits))
@@ -124,6 +133,7 @@ pub(crate) fn list_ports() -> Vec<ListedPort> {
     names
 }
 
+#[cfg(not(windows))]
 fn to_data_bits(d: DataBits) -> serialport::DataBits {
     match d {
         DataBits::Five => serialport::DataBits::Five,
@@ -133,6 +143,7 @@ fn to_data_bits(d: DataBits) -> serialport::DataBits {
     }
 }
 
+#[cfg(not(windows))]
 fn to_stop_bits(s: StopBits) -> serialport::StopBits {
     match s {
         StopBits::One => serialport::StopBits::One,
@@ -140,6 +151,7 @@ fn to_stop_bits(s: StopBits) -> serialport::StopBits {
     }
 }
 
+#[cfg(not(windows))]
 fn to_parity(p: Parity) -> serialport::Parity {
     match p {
         Parity::None => serialport::Parity::None,
@@ -148,6 +160,7 @@ fn to_parity(p: Parity) -> serialport::Parity {
     }
 }
 
+#[cfg(not(windows))]
 fn to_flow_control(f: FlowControl) -> serialport::FlowControl {
     match f {
         FlowControl::None => serialport::FlowControl::None,
