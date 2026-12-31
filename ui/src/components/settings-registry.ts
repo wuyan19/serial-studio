@@ -103,7 +103,7 @@ export function buildSettingsCategories(showServer: boolean, desktop = isTauri()
     ...(showServer && desktop ? [{
       id: "credentials" as const,
       label: "密码管理",
-      description: "所有终端共用这些密码。可为每个密码单独设置 Agent 使用前是否需要确认。",
+      description: "标签表示允许的用途。关联数量按设备统计，同一设备的多条 SSH 连接只计一次。",
       keywords: ["凭据", "password", "credential", "代填", "免确认", "Agent"],
       items: [{ id: "credentials.list", label: "密码管理", control: "credentials" }],
     }] : []),

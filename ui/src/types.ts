@@ -159,6 +159,7 @@ export interface ConnConfig {
 /** 已知的远程设备（桌面端持久化于配置目录 remotes.json；Web/远程窗口由 connConfig 派生单设备，不持久化）。
  *  id 即 devId，用于端口复合键。 */
 export interface RemoteDevice {
+  mac?: string;
   /** 稳定主键（UUID），作为 devId 用于端口复合键。 */
   id: string;
   host: string;
@@ -168,6 +169,37 @@ export interface RemoteDevice {
   securePort?: number;
   verifyHttp?: boolean;
   tlsOnly?: boolean;
+}
+
+/** 设备发现：绑定 MAC 的一个候选地址（与后端 discovery::Candidate 对齐，camelCase）。
+ *  source = "neighbor" 系统邻居表（被动观测）/ "arp" 用户主动发起的扫描；
+ *  reachable = false 表示缓存未确认；ambiguous = true 表示同一 IP 出现在多个本机出口或
+ *  被多个 MAC 认领——归属不明，不用于换址。 */
+export interface DiscoveryCandidate {
+  ip: string;
+  interface: number;
+  reachable: boolean;
+  ambiguous: boolean;
+  source: "neighbor" | "arp";
+  observedAt: number;
+}
+
+/** 换址通知（仅桌面主窗口）：绑定 MAC 的连接原地址不可达时由后端发出。
+ *  used 有值 = 已自动经找回地址连上（SSH 且唯一候选、主机指纹与原信任记录一致）；
+ *  否则给出候选等待用户核对选择。远程服务恒不自动切换。 */
+export interface AddressNotice {
+  kind: "ssh" | "remote";
+  /** SSH 设备 id 或远程设备 id。 */
+  id: string;
+  /** 发起连接的入口，决定"连接一次"之后重试什么。 */
+  origin: "session" | "test" | "files" | "exec";
+  /** 配置中的主机地址。 */
+  host: string;
+  /** 原目标的失败摘要（自动找回成功时为空）。 */
+  reason: string;
+  candidates: DiscoveryCandidate[];
+  used?: string;
+  saveToken?: string;
 }
 
 /** SSH 设备认证方式。本机凭据通过 ID 引用，旧版密码字段只兼容旧请求。 */
@@ -191,6 +223,7 @@ export type SshEndpoint = { name: string; type: "shell"; alias?: string };
  *  注册表在 server 侧（ssh_hosts.json，凭据不落前端存储），UI 经 transport 的
  *  sshList/sshSave 读写全量；线格式与后端 SshHostRecord 对齐（camelCase）。 */
 export interface SshHost {
+  mac?: string;
   /** 稳定主键（UUID），作为 devId 用于端口复合键。 */
   id: string;
   host: string;

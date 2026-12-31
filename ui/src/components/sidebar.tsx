@@ -37,6 +37,7 @@ export function loadPortListView(): PortListView {
 
 /** 端口分组卡（App 派生：本地卡 + 远程设备卡 + SSH 设备卡 + 补充卡）。 */
 export interface PortGroupView {
+  connection?: import("../connection-state").ConnectionState;
   devId: string;
   label: string;
   online?: boolean;
@@ -298,7 +299,7 @@ export function PortsPanel({
   const renderSsh = (row: SshRow, scope: string, ids: string[], deviceLevel = false) => {
     const { group, ports } = row;
     const selected = selectSshPort(ports, activePort);
-    const opened = ports.filter((port) => port.opened);
+    const opened = ports.filter((port) => port.opened && !port.disconnected);
     const activate = () => {
       if (selected) onTriggerPort(selected.pid);
       else if (!group.external) onSshAction(group.devId, "connect");
@@ -307,7 +308,7 @@ export function PortsPanel({
       {...order.bind(scope, deviceLevel ? group.devId : rowKey(row), ids)}
       key={`ssh:${group.devId}`} className={`port-item-row port-item-row--single port-item-row--ssh${deviceLevel ? " port-item-row--device" : ""}`}
       data-active={ports.some((port) => port.pid === activePort)} data-opened={opened.length > 0 || undefined}
-      title={`${group.label} · ${group.detail ?? group.meta?.detail ?? "SSH"}`}
+      title={`${group.label} · ${group.detail ?? group.meta?.detail ?? "SSH"}${group.connection ? " · " + group.connection.label : ""}`}
       onContextMenu={(event) => {
         event.preventDefault();
         if (selected?.locked) return;
@@ -315,7 +316,7 @@ export function PortsPanel({
       }}
     >
       <button className="port-item" onClick={activate}>
-        <span className={`port-item__dot${opened.length ? " open" : ""}`} />
+        <span aria-label={group.connection?.label} className={`port-item__dot${opened.length ? " open" : ""}`} />
         {deviceLevel && <span aria-hidden="true" />}
         <span className="port-item__name">{group.label}</span>
         <span className="port-item__meta">
@@ -358,23 +359,24 @@ export function PortsPanel({
     const canRename = Boolean(dev && getMode() === "local");
     const details = () => onShowDeviceDetail(group.external && group.meta ? { kind: "meta", device: group.meta } : dev ? { kind: "remote", dev } : { kind: "local" });
     const collapsed = !query.trim() && portCollapsed.has(rootId);
-    const needsVerification = ((dev?.securePort && !dev.tlsOnly) || dev?.verifyHttp) && group.online !== true;
+    const busy = group.connection?.tone === "busy";
+    const needsVerification = !busy && ((dev?.securePort && !dev.tlsOnly) || dev?.verifyHttp) && group.online !== true;
     return <div key={`device:${rootId}`} className="macro-group port-group">
       <GroupHead
         dragProps={order.bind(dragScope, rootId, ids)}
         name={title} count={visibleRows.length} collapsed={collapsed}
         onToggle={() => onTogglePortGroup(rootId)}
-        leading={<span className={`dot ${group.online === true ? "on" : group.online === false ? "off" : ""}`} />}
-        title={dev ? `${dev.host}:${dev.port}` : group.detail}
+        leading={<span aria-label={group.connection?.label} className={`dot ${group.online === true ? "on" : group.online === false ? "off" : ""}`} />}
+        title={dev ? `${dev.host}:${dev.port}${group.connection ? " · " + group.connection.label : ""}` : group.detail}
         onRename={canRename && dev ? (name) => onRenameRemote(dev, name) : undefined}
         renameLabel={onManage ? "修改服务昵称" : "重命名设备"} renameInitial={dev?.nickname ?? ""} renamePlaceholder="设备昵称(留空显示地址)"
         menuHidden={!dev && group.devId !== "local" && !group.external}
         extraMenuItems={[
           { label: "设备详情", onSelect: details },
           ...(dev && onManage ? [{ label: "设备与连接", onSelect: () => onManage(`service:${dev.id}`) }] : []),
-          ...(dev && onVerifyRemote ? [{ label: "远程访问验证", onSelect: () => onVerifyRemote(dev) }] : []),
+          ...(dev && !busy && onVerifyRemote ? [{ label: "远程访问验证", onSelect: () => onVerifyRemote(dev) }] : []),
           ...(dev ? [
-            { label: group.online === true ? "断开服务" : "重连服务", onSelect: () => group.online === true ? onDisconnectRemote(dev) : onReconnectRemote(dev) },
+            ...(!busy ? [{ label: group.online === true ? "断开服务" : "重连服务", onSelect: () => group.online === true ? onDisconnectRemote(dev) : onReconnectRemote(dev) }] : []),
             { label: onManage ? "删除远程服务" : "删除设备", danger: true, onSelect: () => onRemoveRemote(dev) },
           ] : []),
         ]}
@@ -382,7 +384,7 @@ export function PortsPanel({
       {!collapsed && <div className="connection-tree__children">
         {visibleRows.map((row) => row.kind === "ssh" ? renderSsh(row, scope, rowIds) : renderSerial(group, row.port, false, scope, rowIds))}
         {dev && needsVerification && onVerifyRemote ? <button className="btn" onClick={() => onVerifyRemote(dev)}>输入验证码</button> :
-          !visibleRows.length && <p className="sidebar__empty">{group.online === false ? "未连接" : group.online === undefined && group.devId !== "local" ? "连接中…" : "无可用端口"}</p>}
+          (!visibleRows.length || busy) && <p className="sidebar__empty">{group.connection && group.connection.tone !== "ok" ? group.connection.label : group.online === false ? "未连接" : group.online === undefined && group.devId !== "local" ? "连接中…" : "无可用端口"}</p>}
       </div>}
     </div>;
   };

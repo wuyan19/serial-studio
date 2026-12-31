@@ -1,4 +1,4 @@
-import type { Macro, PortInfo, Script, SerialConfig, SshHost, SshOpenError } from "./types";
+import type { AddressNotice, Macro, PortInfo, Script, SerialConfig, SshHost, SshOpenError } from "./types";
 import { Channel } from "@tauri-apps/api/core";
 import { getMode, getRemoteFromUrl, loadConn, tauriInvoke } from "./lib";
 import type { PortGroupsOperation, PortGroupsSnapshot } from "./port-groups";
@@ -69,6 +69,9 @@ export interface Transport {
   /** 主动拉一次设备在线快照(订阅 onDevices 后调用)。事件是增量推送,窗口加载/
    *  刷新后早已在线的设备不会再发事件——不补拉初始态,设备卡会永悬"连接中…"。 */
   listDevices(): Promise<void>;
+  /** 换址通知:绑定 MAC 的连接原地址不可达,后端已自动经找回地址连上或给出候选待选。
+   *  仅桌面本地形态会收到(候选依赖本机邻居表,Web/远程窗口不涉及)。 */
+  onAddress(cb: (notice: AddressNotice) => void): () => void;
   /** 持有者数量变化（有人加入/退出，端口未关）。 */
   onHolders(cb: (port: string, holders: number) => void): () => void;
   /** 端口元数据（别名等）变更——重新拉取端口列表（别的客户端改了别名时及时同步）。 */
@@ -144,6 +147,7 @@ export interface TransportEventsMap {
   disconnected: (port: string) => void;
   kicked: (port: string) => void;
   devices: (devices: { id: string; online: boolean; host?: string; port?: number }[]) => void;
+  address: (notice: AddressNotice) => void;
   holders: (port: string, holders: number) => void;
   metaChanged: () => void;
   scriptsChanged: () => void;
@@ -180,6 +184,7 @@ abstract class TransportEventBase {
     scriptLog: new Set(),
     connected: new Set(),
     devices: new Set(),
+    address: new Set(),
     sshHosts: new Set(),
     sshTestResult: new Set(),
   };
@@ -211,6 +216,10 @@ abstract class TransportEventBase {
   onDevices(cb: TransportEventsMap["devices"]) {
     this.handlers.devices.add(cb);
     return () => { this.handlers.devices.delete(cb); };
+  }
+  onAddress(cb: TransportEventsMap["address"]) {
+    this.handlers.address.add(cb);
+    return () => { this.handlers.address.delete(cb); };
   }
   onHolders(cb: TransportEventsMap["holders"]) {
     this.handlers.holders.add(cb);
@@ -788,17 +797,26 @@ export class LocalTransport extends TransportEventBase implements Transport {
   /** per-port 字节流通道。Channel 无需 unlisten，关闭走 close_port_stream 摘除。 */
   private streamChannels = new Map<string, Channel<ArrayBuffer>>();
   private configurationEventsReady: Promise<void>;
+  private eventsReady: Promise<void>;
+  private cleanup?: Promise<void>;
+  private pendingUnlisten: Promise<void>[] = [];
+
+  // Tauri 将注销函数声明为返回 void，运行时可能实际返回 Promise。
+  private async unregister(un: () => void) {
+    try { await un(); } catch (e) { console.error("本地事件注销失败", e); }
+  }
 
   /** 登记注销函数;实例已销毁则注册即撤销。 */
   private track(un: () => void) {
-    if (this.disposed) un();
+    if (this.disposed) this.pendingUnlisten.push(this.unregister(un));
     else this.unlisten.push(un);
   }
 
   constructor() {
     super();
-    this.setupEvents();
+    this.eventsReady = this.setupEvents();
     this.configurationEventsReady = import("@tauri-apps/api/event").then(async ({ listen }) => {
+      if (this.disposed) return;
       this.track(await listen("scripts-changed", () => this.handlers.scriptsChanged.forEach((cb) => cb())));
       if (this.disposed) return;
       this.track(await listen<PortGroupsSnapshot>("port-groups-changed", (event) =>
@@ -810,59 +828,44 @@ export class LocalTransport extends TransportEventBase implements Transport {
   private setupEvents() {
     const setup = async () => {
       const { listen } = await import("@tauri-apps/api/event");
+      const on = async <T>(name: string, handler: import("@tauri-apps/api/event").EventCallback<T>) => {
+        if (!this.disposed) this.track(await listen<T>(name, handler));
+      };
       // 数据走 per-port Channel 直传（open 时建），不再 listen("serial-data")。
-      this.track(
-        await listen<string>("serial-opened", (e) =>
-          this.handlers.opened.forEach((cb) => cb(e.payload)))
+      await on<string>("serial-opened", (e) =>
+        this.handlers.opened.forEach((cb) => cb(e.payload)));
+      await on<string>("serial-closed", (e) =>
+        this.handlers.closed.forEach((cb) => cb(e.payload)));
+      await on<string>("serial-disconnected", (e) =>
+        this.handlers.disconnected.forEach((cb) => cb(e.payload)));
+      await on<{ port: string; holders: number }>("serial-holders", (e) =>
+        this.handlers.holders.forEach((cb) => cb(e.payload.port, e.payload.holders)));
+      await on<{ message: string }>("serial-error", (e) =>
+        this.handlers.error.forEach((cb) => cb(e.payload.message)));
+      await on<{ run_id?: string; name: string; success: boolean; message: string }>(
+        "macro-result",
+        (e) =>
+          this.handlers.macroResult.forEach((cb) =>
+            cb(e.payload.run_id, e.payload.name, e.payload.success, e.payload.message)
+          )
       );
-      this.track(
-        await listen<string>("serial-closed", (e) =>
-          this.handlers.closed.forEach((cb) => cb(e.payload)))
+      await on<{ run_id?: string; name: string; success: boolean; message: string }>(
+        "script-result",
+        (e) =>
+          this.handlers.scriptResult.forEach((cb) =>
+            cb(e.payload.run_id, e.payload.name, e.payload.success, e.payload.message)
+          )
       );
-      this.track(
-        await listen<string>("serial-disconnected", (e) =>
-          this.handlers.disconnected.forEach((cb) => cb(e.payload)))
+      await on<{ run_id: string; message: string }>("script-log", (e) =>
+        this.handlers.scriptLog.forEach((cb) => cb(e.payload.run_id, e.payload.message))
       );
-      this.track(
-        await listen<{ port: string; holders: number }>("serial-holders", (e) =>
-          this.handlers.holders.forEach((cb) => cb(e.payload.port, e.payload.holders)))
-      );
-      this.track(
-        await listen<{ message: string }>("serial-error", (e) =>
-          this.handlers.error.forEach((cb) => cb(e.payload.message)))
-      );
-      this.track(
-        await listen<{ run_id?: string; name: string; success: boolean; message: string }>(
-          "macro-result",
-          (e) =>
-            this.handlers.macroResult.forEach((cb) =>
-              cb(e.payload.run_id, e.payload.name, e.payload.success, e.payload.message)
-            )
-        )
-      );
-      this.track(
-        await listen<{ run_id?: string; name: string; success: boolean; message: string }>(
-          "script-result",
-          (e) =>
-            this.handlers.scriptResult.forEach((cb) =>
-              cb(e.payload.run_id, e.payload.name, e.payload.success, e.payload.message)
-            )
-        )
-      );
-      this.track(
-        await listen<{ run_id: string; message: string }>("script-log", (e) =>
-          this.handlers.scriptLog.forEach((cb) => cb(e.payload.run_id, e.payload.message))
-        )
-      );
-      this.track(
-        await listen("ports-meta-changed", () =>
-          this.handlers.metaChanged.forEach((cb) => cb()))
-      );
-      this.track(
-        await listen("devices-changed", () => { void this.listDevices(); })
-      );
+      await on("ports-meta-changed", () =>
+        this.handlers.metaChanged.forEach((cb) => cb()));
+      await on("devices-changed", () => { void this.listDevices(); });
+      await on<AddressNotice>("device-address", (e) =>
+        this.handlers.address.forEach((cb) => cb(e.payload)));
     };
-    setup().catch((e) => console.error("本地事件订阅失败", e));
+    return setup().catch((e) => console.error("本地事件订阅失败", e));
   }
 
   async list() {
@@ -1021,11 +1024,16 @@ export class LocalTransport extends TransportEventBase implements Transport {
   }
 
   dispose() {
+    if (this.cleanup) return this.cleanup;
     this.disposed = true;
-    this.unlisten.forEach((fn) => fn());
+    this.pendingUnlisten = this.unlisten.splice(0).map((fn) => this.unregister(fn));
     // 不调 close_port_stream：保持“端口随窗口 Destroyed 释放”的现有语义。
     // 仅清前端引用；后端通道由 Destroyed 的 remove_window 兜底。
     this.streamChannels.clear();
+    // 先等两个注册流程退出，再等待包括晚到监听在内的所有注销请求。
+    this.cleanup = Promise.allSettled([this.eventsReady, this.configurationEventsReady])
+      .then(async () => { await Promise.all(this.pendingUnlisten.splice(0)); });
+    return this.cleanup;
   }
 }
 

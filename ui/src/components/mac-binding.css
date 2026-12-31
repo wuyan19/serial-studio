@@ -1,0 +1,58 @@
+.dialog--detail.dialog--binding {
+  min-width: 0;
+  width: min(480px, 94vw);
+  max-width: 94vw;
+  overflow-wrap: anywhere;
+}
+.dialog--binding .detail-row .btn { padding: 4px 10px; white-space: nowrap; }
+.dialog--binding .row:has(.detail-mac) { align-items: baseline; }
+.detail-mac { flex-wrap: wrap; }
+.detail-mac__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.detail-mac > .detail-row__value { flex: 1 0 17ch; }
+.detail-mac__results {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+.detail-mac__note { display: block; color: var(--ink-dim); font-size: var(--fs-sm); }
+.detail-mac__results .detail-row + .detail-row {
+  border-top: 1px solid var(--hairline);
+  padding-top: 6px;
+}
+
+.mac-scope, .mac-running {
+  min-width: 0;
+  margin: 10px 0;
+  padding: 0;
+  border: none;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.mac-scope legend, .mac-running strong { font-weight: 600; padding: 0; }
+.mac-scope p, .mac-network small { color: var(--ink-dim); }
+.mac-network {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 9px;
+  margin: 6px 0;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.mac-network input { margin: 0; accent-color: var(--accent); }
+.mac-network small { display: block; font-size: inherit; margin-top: 3px; }
+.mac-network:has(:disabled) { color: var(--ink-dim); cursor: default; }
+.mac-network:has(:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.mac-network:focus-within { outline: var(--focus-outline); }
+.mac-scope .btn-row { flex-wrap: wrap; margin-top: 10px; }
+.mac-running progress { display: block; width: 100%; margin-top: 8px; accent-color: var(--accent); }

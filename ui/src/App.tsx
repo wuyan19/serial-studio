@@ -1,8 +1,10 @@
+import { needsCode, sshState, useServiceActions } from "./connection-state";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { DeviceManager, type ManagerTarget } from "./components/device-manager";
+import { DeviceManager, LinkedSshEditor, type ManagerTarget } from "./components/device-manager";
 import { inventory, pending, useDeviceLinks, withoutMember } from "./device-links";
 import type {
   ActionId,
+  AddressNotice,
   ConnConfig,
   CaptureSession,
   Macro,
@@ -70,6 +72,8 @@ import { connectionColorKey, loadConnectionColors, saveConnectionColors, type Co
 import { AccessDialog } from "./components/access-dialog";
 import { accessOrigin, DEFAULT_ACCESS_PORT, fetchAccessStatus, logoutWebAccess, verifyWebAccess, type PublicAccessStatus } from "./access";
 import {
+  AddressNoticeDialog,
+  RecoveredAddress,
   ConfirmDialog,
   ExportMacrosDialog,
   ExportScriptsDialog,
@@ -200,6 +204,19 @@ function initRemoteFromConn(c: ConnConfig): RemoteDevice[] {
   return [{ id: "remote", host: c.host, port: c.port, securePort: c.secure ? c.port : undefined }];
 }
 
+type AddressTarget = { label: string; ssh?: SshHost; device?: RemoteDevice };
+
+/** 换址通知对应的连接（按 id 实时查本地注册表）：ssh 回退 user@host，远程服务回退 host:port。
+ *  连接已被删除时返回 undefined——通知随之失效。 */
+function addressTarget(notice: AddressNotice, hosts: SshHost[], remotes: RemoteDevice[]): AddressTarget | undefined {
+  if (notice.kind === "ssh") {
+    const ssh = hosts.find((h) => h.id === notice.id);
+    return ssh && { label: ssh.nickname?.trim() || `${ssh.username}@${ssh.host}`, ssh };
+  }
+  const device = remotes.find((d) => d.id === notice.id);
+  return device && { label: device.nickname?.trim() || `${device.host}:${device.port}`, device };
+}
+
 /**
  * Serial Studio 前端主组件（Tauri 与浏览器共用）。
  * 数据面走 Transport（本地 IPC / 远程 WS），控制面走 Tauri invoke。
@@ -274,7 +291,7 @@ export default function App() {
   const [remotesReady, setRemotesReady] = useState(!isLocal);
   const [shareOpen, setShareOpen] = useState(false);
   const [sharedDevice, setSharedDevice] = useState<DeviceShareAddress | null>(null);
-  const [remoteInput, setRemoteInput] = useState<{ host: string; port: number; nickname: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean }>({ host: "", port: 18700, nickname: "" });
+  const [remoteInput, setRemoteInput] = useState<{ host: string; port: number; nickname: string; mac?: string; securePort?: number; tlsOnly?: boolean; verifyHttp?: boolean }>({ host: "", port: 18700, nickname: "" });
   /** 设备详情弹窗：存 id 而非设备快照——App 侧按 id 实时查找注入，改名/状态变化即时刷新。 */
   /** 通用设备详情弹窗目标(remote/ssh 按 id 实时查本地注册表;meta = 级联补充卡,
    *  按 device.id 从端口行实时查元数据;local = 本机)。 */
@@ -290,9 +307,24 @@ export default function App() {
   const [sshManagerOpen, setSshManagerOpen] = useState(false);
   /** 独立编辑弹窗的设备（右键「编辑设备」/认证失败弹窗直达，不经管理列表）；null = 关。 */
   const [sshEditDirect, setSshEditDirect] = useState<{ host: SshHost; duplicate?: boolean } | null>(null);
+  const sshTesting = useRef(new Map<string, symbol>());
   const [sshTests, setSshTests] = useState<Map<string, SshTestState>>(new Map());
   /** SSH open 失败的交互闭环态：弹认证重输/指纹确认弹窗(host 按渲染时 id 现查,不存快照)。 */
   const [sshIssue, setSshIssue] = useState<SshIssue | null>(null);
+  /** 换址通知队列(桌面本地形态):绑定 MAC 的连接原地址不可达,等用户核对候选地址。
+   *  一次只弹一条;同一连接的新通知替换旧的(后端在用户决定前不会重复提示)。 */
+  const [recovered, setRecovered] = useState<(AddressNotice & { expires: number })[]>([]);
+  useEffect(() => {
+    if (!recovered.length) return;
+    const timer = window.setTimeout(() => {
+      setRecovered(prev => prev.filter(item => item.expires > Date.now()));
+    }, Math.max(0, recovered[0].expires - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [recovered]);
+  const [addressNotices, setAddressNotices] = useState<AddressNotice[]>([]);
+  // sshHosts 的快照镜像:bindTransport 空依赖、只绑一次,回调里读最新注册表用。
+  const sshHostsRef = useRef(sshHosts);
+  sshHostsRef.current = sshHosts;
   const [srvSettings, setSrvSettings] = useState<SrvSettings | null>(null);
   /** 设置页当前分类（null=关闭）。原 settings/about/shortcuts 三个模态开关合一。 */
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategoryId | null>(null);
@@ -447,6 +479,7 @@ export default function App() {
     setToasts((prev) => [...prev.slice(-3), { id, ok, text, panel }]); // 最多同时 4 条
     window.setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), ok ? 3000 : 6000);
   }, []);
+  const services = useServiceActions(remotes, devOnline, pushToast);
   // 事件回调里读当前活动面板(避免闭包过期;activityRef 已被 LED 活动时间戳占用,故名 activityViewRef)
   const activityViewRef = useRef<ActivityView>(null);
   // 最后展开的面板:分隔条拖窄自动折叠后,右拖再展开时还原到它(初始/兜底「连接」)
@@ -1056,6 +1089,28 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
         }
         // 列表是合并视图,刷新一次即可(勿在循环内逐设备拉——D 台在线会放大 D 倍)
         if (anyOnline) t.list();
+      }),
+      // 换址通知(仅桌面本地形态收到):后端已自动经找回地址连上 → 轻提示实际地址;
+      // 否则排队,由用户核对候选后选择。
+      t.onAddress((notice) => {
+        const label = addressTarget(notice, sshHostsRef.current, remotesRef.current)?.label ?? notice.host;
+        const expires = Date.now() + 5 * 60_000;
+        setRecovered(prev => {
+          const rest = prev.filter(n => n.kind !== notice.kind || n.id !== notice.id);
+          return notice.used && notice.saveToken ? [...rest, { ...notice, expires }] : rest;
+        });
+        if (notice.used) {
+          setAddressNotices(prev => prev.filter(n => n.kind !== notice.kind || n.id !== notice.id));
+          if (notice.saveToken) return;
+          const target = addressTarget(notice, sshHostsRef.current, remotesRef.current);
+          const hint = target?.ssh?.auth.type === "config" ? "请在本机 SSH Config 中修改地址" : "如需保存，请编辑连接并核对凭据";
+          libNotify("已通过 " + notice.used + " 连接「" + label + "」。" + hint, 8000);
+          return;
+        }
+        setAddressNotices((prev) => [
+          ...prev.filter((n) => n.kind !== notice.kind || n.id !== notice.id),
+          notice,
+        ]);
       }),
       t.onData((port, data) => {
         const pid = wireToPid(devId, port); // 本地线名即 pid;远程线名加设备前缀
@@ -1766,7 +1821,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     if (!host || remotes.some(r => r.host === host && r.port === input.port)) return false;
     const dev: RemoteDevice = {
       id: crypto.randomUUID(), host, port: input.port, nickname: input.nickname?.trim() || undefined,
-      securePort: input.securePort, tlsOnly: input.tlsOnly, verifyHttp: input.verifyHttp,
+      mac: input.mac, securePort: input.securePort, tlsOnly: input.tlsOnly, verifyHttp: input.verifyHttp,
     };
     if (isLocal) void saveService(dev, true).catch(e => libError(String(e)));
     else {
@@ -1851,6 +1906,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
       ? [...sshHosts, { ...host, id: host.id || crypto.randomUUID() }]
       : sshHosts.map(h => h.id === host.id ? host : h);
     await transport.sshSave(next);
+    sshTesting.current.delete(host.id);
     setSshTests(prev => { const n = new Map(prev); n.delete(host.id); return n; });
   };
 
@@ -1880,6 +1936,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
             if (!transport) throw new Error("连接不可用");
             await transport.sshSave(next);
             if (!isLocal) setSshHosts(next);
+            sshTesting.current.delete(host.id);
             setSshTests(prev => { const n = new Map(prev); n.delete(host.id); return n; });
             if (isLocal) void updateLinks(links => withoutMember(links, `ssh:${host.id}`)).catch(e => libError(String(e)));
           } catch (e) {
@@ -1895,18 +1952,30 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
   const testSsh = async (host: SshHost) => {
     const transport = cmdTransport();
     if (!transport) { libError("连接不可用，请先连接服务"); return; }
+    if (sshTesting.current.has(host.id)) return;
+    const token = Symbol();
+    sshTesting.current.set(host.id, token);
     setSshTests((prev) => new Map(prev).set(host.id, { status: "testing" }));
     try {
       const r = await transport.sshTest(host.id);
-      if (cmdTransport() !== transport) return;
+      if (sshTesting.current.get(host.id) !== token || cmdTransport() !== transport) return;
       setSshTests((prev) => new Map(prev).set(host.id, { status: r.ok ? "ok" : "fail", message: r.message }));
       if (!r.ok && r.ssh && r.ssh.kind !== "other") {
         setSshIssue({ hostId: host.id, error: r.ssh });
       } else if (!r.ok && r.message) libError(`SSH 测试失败：${r.message}`);
     } catch (e) {
-      if (cmdTransport() !== transport) return;
+      if (sshTesting.current.get(host.id) !== token || cmdTransport() !== transport) return;
       setSshTests((prev) => new Map(prev).set(host.id, { status: "fail", message: String(e) }));
       libError(`SSH 测试失败：${String(e)}`);
+    } finally {
+      if (sshTesting.current.get(host.id) === token) {
+        sshTesting.current.delete(host.id);
+        if (cmdTransport() !== transport) setSshTests(prev => {
+          const next = new Map(prev);
+          next.delete(host.id);
+          return next;
+        });
+      }
     }
   };
 
@@ -1967,6 +2036,68 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     else if (sessionRef.current.portAttempts.has(issue.pid)) await reconnectPort(issue.pid);
   };
 
+  // ===== 换址提示(绑定 MAC 的连接原地址不可达,见 discovery::Recovery) =====
+  const saveRecovered = async (hostId: string, token: string, ip: string) => {
+    await tauriInvoke("ssh_save_recovered", { hostId, token });
+    try {
+      await cmdTransport()?.sshList();
+      libNotify(`已保存 SSH 地址，下次将连接 ${ip}`);
+    } catch {
+      libError("地址已保存，但 SSH 列表刷新失败，请重新打开设备管理");
+    }
+  };
+  const dismissAddressNotice = (notice: AddressNotice) => {
+    setAddressNotices((prev) => prev.filter((n) => n !== notice));
+  };
+
+  /** "连接一次":下一次 SSH 连接临时改拨选定地址(后端复核它仍属于绑定的设备,主机指纹
+   *  照常按原目标核验),然后重试刚才发起的连接。不修改配置。 */
+  const connectOnce = async (notice: AddressNotice, ip: string) => {
+    try {
+      await tauriInvoke("ssh_connect_once", { hostId: notice.id, ip, origin: notice.origin });
+    } catch (e) {
+      libError(`无法改用 ${ip}：${String(e)}`);
+      return;
+    }
+    dismissAddressNotice(notice);
+    if (notice.origin === "test") {
+      const host = sshHostsRef.current.find((h) => h.id === notice.id);
+      if (host) void testSsh(host);
+    } else if (notice.origin === "session") {
+      // 刚才失败的终端标签原地重试;没留下标签(如断线重放)则新开一个
+      const failed = [...sessionRef.current.portAttempts]
+        .filter(([pid, attempt]) => attempt.status === "failed" && parsePortId(pid).devId === notice.id)
+        .map(([pid]) => pid);
+      if (failed.length) failed.forEach((pid) => void reconnectPort(pid));
+      else void newShellSession(notice.id);
+    } else {
+      libNotify(`下一次同类操作将改用 ${ip}，请重试刚才的操作。`);
+    }
+  };
+
+  /** SSH 打开编辑表单并带入新地址(沿用目标变更校验,保存才生效);远程服务
+   *  直接走原保存流程——后端随之按新地址重建连接。 */
+  const useAddress = async (notice: AddressNotice, ip: string) => {
+    if (notice.kind === "ssh") {
+      dismissAddressNotice(notice);
+      setManager({ key: `ssh:${notice.id}`, action: "edit", host: ip });
+      return;
+    }
+    const device = remotesRef.current.find((d) => d.id === notice.id);
+    if (!device || device.host !== notice.host) throw new Error("服务地址已变化，请重新核对");
+    await saveService({ ...device, host: ip }, false);
+    dismissAddressNotice(notice);
+    libNotify(`已保存服务地址 ${ip}，正在尝试重连`);
+  };
+
+  /** 关闭提示时，远程服务保持断开(后端停止等待与重试),随时可手动重连。 */
+  const ignoreAddressNotice = (notice: AddressNotice) => {
+    dismissAddressNotice(notice);
+    if (notice.kind === "remote") {
+      void tauriInvoke("device_disconnect", { devId: notice.id }).catch((e) => libError(String(e)));
+    }
+  };
+
   /** 侧栏 SSH 卡菜单动作分发。 */
   const onSshAction = (devId: string, action: "connect" | "edit" | "duplicate" | "delete") => {
     const host = sshHosts.find((h) => h.id === devId);
@@ -1983,8 +2114,8 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
   /** 手动重连。桌面:后端删旧连接建新(device_connect);远程窗口/Web:前端重建 transport。 */
   const reconnectRemote = (dev: RemoteDevice) => {
     if (isLocal) {
-      if ((dev.securePort !== undefined && !dev.tlsOnly) || dev.verifyHttp) { setRemoteAccess(dev); return; }
-      void tauriInvoke("device_connect", { devId: dev.id }).catch((e) => libError(String(e)));
+      if (needsCode(dev)) { setRemoteAccess(dev); return; }
+      services.run(dev, true, () => tauriInvoke("device_connect", { devId: dev.id }));
       return;
     }
     unsubsByDev.current.get(dev.id)?.forEach((fn) => fn());
@@ -2010,7 +2141,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
     const doDisconnect = () => {
       if (isLocal) {
         // 后端断连;断开事件会经 devices-changed 到达,tab 保留(Rust 侧 drainer 标 disconnected)
-        void tauriInvoke("device_disconnect", { devId: dev.id }).catch((e) => libError(String(e)));
+        services.run(dev, false, () => tauriInvoke("device_disconnect", { devId: dev.id }));
         return;
       }
       tabs.forEach((pid) => prunePort(pid));
@@ -2087,12 +2218,25 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
         ports,
       };
     });
+  const sshAttempts = new Map<string, { opening: boolean; failure?: string }>();
+  for (const [pid, attempt] of portAttempts) {
+    const id = sshHostOfPid(pid)?.id;
+    if (id && !sshAttempts.get(id)?.opening) {
+      sshAttempts.set(id, attempt.status === "opening" ? { opening: true } : { opening: false, failure: attempt.message });
+    }
+  }
+  const sshConnection = (id: string) => {
+    const active = (portsByDev[id] ?? []).filter(p => p.opened && !p.disconnected && p.kind !== "serial").length;
+    const attempt = sshAttempts.get(id);
+    return sshState(active, attempt?.opening, attempt?.failure);
+  };
   const portGroups: PortGroupView[] = [
     ...(isLocal ? [{ devId: "local", label: "本地", online: devOnline["local"], ports: portsByDev["local"] ?? [] }] : []),
     ...remotes.map((d) => ({
       devId: d.id,
       label: d.nickname?.trim() || `${d.host}:${d.port}`,
       online: devOnline[d.id],
+      connection: services.state(d),
       ports: portsByDev[d.id] ?? [],
     })),
     // SSH 卡:端口行直接来自 server 侧 list(注册表端点行 + manager 快照的实例行
@@ -2103,6 +2247,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
       label: h.nickname?.trim() || `${h.username}@${h.host}`,
       detail: `${h.username}@${h.host}:${h.port}`,
       kind: "ssh" as const,
+      connection: sshConnection(h.id),
       ports: portsByDev[h.id] ?? [],
     })),
     ...extraGroups,
@@ -2764,6 +2909,9 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
       {settingsCategory && (
         <SettingsPage
           initialCategory={settingsCategory}
+          renderHost={isLocal ? (hostId, purpose, close) => <LinkedSshEditor hostId={hostId} purpose={purpose}
+            hosts={sshHosts} remotes={remotes} links={links} update={updateLinks} saveSsh={saveSsh} close={close} /> : undefined}
+          links={links}
           version={version}
           connConfig={connConfig}
           srvSettings={srvSettings}
@@ -2864,7 +3012,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
       {manager && isLocal && <DeviceManager
         key={JSON.stringify(manager)} target={manager} hosts={sshHosts} remotes={remotes}
         links={links} problem={linksProblem} update={updateLinks}
-        online={devOnline} testOf={id => sshTests.get(id)}
+        online={devOnline} sshConnection={sshConnection} serviceConnection={services.state} testOf={id => sshTests.get(id)}
         saveSsh={saveSsh} saveService={saveService}
         onTest={testSsh} onOpen={id => onSshAction(id, "connect")} onDelete={deleteSshHost}
         onVerify={setRemoteAccess} onReconnect={reconnectRemote} onDisconnect={disconnectRemote}
@@ -2901,6 +3049,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
         }
         await tauriInvoke("verify_remote_access", { devId: current.id, code });
         setRemoteAccess(null);
+        if (!sessionRef.current.devOnline[current.id]) services.run({ ...current, ...options }, true);
         libNotify("远程设备已验证，正在连接…");
       }} />}
       {/* 通用设备详情(remote/SSH/本机):按 id 实时查找,设备被删 → info 为空 → 不渲染 */}
@@ -2911,6 +3060,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
           if (dev) {
             info = {
               icon: "globe",
+              binding: isLocal ? { id: dev.id, host: dev.host, mac: dev.mac } : undefined,
               label: dev.nickname?.trim() || `${dev.host}:${dev.port}`,
               rows: [
                 { label: "地址", value: `${dev.host}:${dev.port}`, copy: true },
@@ -2919,6 +3069,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
                 { label: "设备 ID", value: dev.id, copy: true },
               ],
               online: devOnline[dev.id],
+              statusNode: <><span className={devOnline[dev.id] ? "dot on" : "dot"} /> {services.state(dev).label}</>,
               ports: portsByDev[dev.id] ?? [],
               hint: "设备 ID 是该设备的稳定标识（MCP 寻址等用途），重连/改名不变。",
             };
@@ -2926,11 +3077,11 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
         } else if (deviceDetail.kind === "ssh") {
           const host = sshHosts.find((h) => h.id === deviceDetail.id);
           if (host) {
-            // SSH 无"连接中"三态(懒连接):状态 = 空闲/活动会话数,端口列端点+实例行
             const rows = portsByDev[host.id] ?? [];
-            const opened = rows.filter((p) => p.opened).length;
+            const connection = sshConnection(host.id);
             info = {
               icon: "ssh",
+              binding: isLocal ? { id: host.id, host: host.host, mac: host.mac } : undefined,
               label: host.nickname?.trim() || `${host.username}@${host.host}`,
               rows: [
                 { label: "地址", value: `${host.host}:${host.port}`, copy: true },
@@ -2940,11 +3091,7 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
                 { label: "设备 ID", value: host.id, copy: true },
                 { label: "端点", value: host.endpoints.map((e) => e.alias?.trim() || e.name).join(" · ") || "—" },
               ],
-              statusNode: opened > 0 ? (
-                <><span className="dot on" /> 在线 · {opened} 个活动会话</>
-              ) : (
-                <><span className="dot" /> 空闲</>
-              ),
+              statusNode: <><span className={connection.tone === "ok" ? "dot on" : "dot"} /> {connection.label}</>,
               portsText:
                 rows.map((p) => displayPortName(p.name)).join(" · ") ||
                 host.endpoints.map((e) => e.alias?.trim() || e.name).join(" · "),
@@ -3133,6 +3280,31 @@ function waitInflight(inflight: Set<PortId>, pid: PortId): Promise<void> {
           );
         }
         return null;
+      })()}
+      {isLocal && (() => {
+        const item = recovered.find(n => sshHosts.some(h => h.id === n.id && h.host === n.host && h.mac));
+        const host = item && sshHosts.find(h => h.id === item.id);
+        if (!item?.used || !host) return null;
+        const ip = item.used;
+        return <RecoveredAddress key={item.saveToken} notice={item} expires={item.expires}
+          label={host.nickname?.trim() || host.username + "@" + host.host}
+          onSave={(id, token) => saveRecovered(id, token, ip)}
+          onDismiss={() => setRecovered(prev => prev.filter(n => n.saveToken !== item.saveToken))} />;
+      })()}
+      {/* 换址提示:一次一条,连接按 id 实时查注册表(已删除的通知自然失效) */}
+      {(() => {
+        const notice = addressNotices.find((n) => addressTarget(n, sshHosts, remotes));
+        const target = notice && addressTarget(notice, sshHosts, remotes);
+        if (!notice || !target) return null;
+        // 目标地址来自本机 SSH Config 的连接:地址不在表单里,只展示找到的地址
+        const fixed = target.ssh?.auth.type === "config";
+        return <AddressNoticeDialog key={JSON.stringify([notice.kind, notice.id, notice.host, notice.candidates])}
+          notice={notice}
+          label={target.label}
+          onConnectOnce={notice.kind === "ssh" && !fixed ? (ip) => void connectOnce(notice, ip) : undefined}
+          onUse={fixed ? undefined : (ip) => useAddress(notice, ip)}
+          fixedReason={fixed ? "该连接的目标地址由本机 SSH Config 决定，请在那里修改。" : undefined}
+          onIgnore={() => ignoreAddressNotice(notice)} />;
       })()}
       {confirmState && (
         <ConfirmDialog

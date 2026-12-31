@@ -2,6 +2,7 @@
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { sshState } from "../connection-state";
 import { DeviceManager } from "./device-manager";
 import { tauriInvoke } from "../lib";
 import { associate, inventory, rekeyServices, useDeviceLinks, withoutMember, type DeviceLink } from "../device-links";
@@ -79,12 +80,24 @@ it("links and detaches existing connections without rewriting credentials, route
   expect(props.onTest).toHaveBeenCalledWith(host);
   await click("断开");
   expect(props.onDisconnect).toHaveBeenCalledWith(service);
-  await click("更多操作",rows()[1]);
-  await click("拆为独立设备");
+  await click("拆为独立设备", rows()[1]);
   expect(props.links[0].members).toEqual(["ssh:one"]);
   expect(props.saveSsh).not.toHaveBeenCalled();
   expect(props.saveService).not.toHaveBeenCalled();
   expect(props.onRemove).not.toHaveBeenCalled();
+});
+
+it("exposes management actions directly for the correct connection", async () => {
+  props.links = [link];
+  await render();
+  const [ssh, remote] = rows();
+  expect(ssh.querySelector('[aria-label="复制为新设备"]')).toBeTruthy();
+  expect(remote.querySelector('[aria-label="复制为新设备"]')).toBeNull();
+  await click("删除连接", ssh);
+  expect(props.onDelete).toHaveBeenCalledWith(host);
+  expect(props.onRemove).not.toHaveBeenCalled();
+  await click("删除连接", remote);
+  expect(props.onRemove).toHaveBeenCalledWith(service);
 });
 
 it("keeps the remote service editor open on failure, retaining the ID and WSS mode", async () => {
@@ -238,4 +251,33 @@ it("does not list another host as a candidate or allow a second service", async 
   await click("使用已有服务");
   expect(el.querySelectorAll("option")).toHaveLength(1);
   expect(() => associate([link], inventory([host],[service],[link])[0], "Eddie", "service:two")).toThrow("已有远程服务");
+});
+
+it("separates SSH tests from real sessions and service status even for equal IDs", async () => {
+  props.links = [link];
+  props.testOf = () => ({ status: "ok" });
+  await render();
+  expect(rows()[0].textContent).toContain("未连接");
+  expect(rows()[0].textContent).toContain("上次测试通过");
+  expect(rows()[1].textContent).toContain("已连接");
+  props.sshConnection = () => sshState(2);
+  props.testOf = () => ({ status: "fail", message: "认证失败" });
+  props.serviceConnection = () => ({ label: "断开中…", tone: "busy" });
+  await render();
+  expect(rows()[0].textContent).toContain("已连接 · 2 个会话");
+  expect(rows()[0].textContent).toContain("认证失败");
+  expect(rows()[1].textContent).toContain("断开中…");
+  await click("断开");
+  expect(props.onDisconnect).not.toHaveBeenCalled();
+});
+
+it("offers one verification action for a disconnected protected service", async () => {
+  props.links = [link];
+  props.remotes = [{ ...service, tlsOnly: false }];
+  props.online = { one: false };
+  await render();
+  expect(rows()[1].textContent).toContain("待验证");
+  expect(rows()[1].textContent).not.toContain("访问验证");
+  await click("验证并连接");
+  expect(props.onReconnect).toHaveBeenCalledWith(props.remotes[0]);
 });

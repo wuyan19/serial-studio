@@ -1,13 +1,16 @@
+import { needsCode, serviceState, sshState, type ConnectionState } from "../connection-state";
 import { useRef, useState } from "react";
-import { IconClose, IconEdit, IconGlobe, IconLink, IconMore, IconPlus, IconSsh, IconWinMax, IconWinRestore } from "../icons";
+import { IconClose, IconCopy, IconUnlink, IconEdit, IconGlobe, IconLink, IconTrash, IconPlus, IconSsh, IconWinMax, IconWinRestore } from "../icons";
 import { confirmDevice, primary, pending, registered, associate, inventory, withoutMember, type ConnectionKey, type DeviceConnection, type DeviceLink, type ManagedDevice, type UpdateLinks } from "../device-links";
 import type { RemoteDevice, SshHost, SshTestState } from "../types";
+import type { Purpose } from "./credentials";
 import { RemoteDialog, SshHostForm, sshAuthLabel } from "./dialogs";
 import { useDialogA11y, useDialogKeys } from "./primitives";
 import "./settings-page.css";
 import "./device-manager.css";
 
-export type ManagerTarget = { key?: ConnectionKey; action?: "edit" | "duplicate" };
+/** `host`：打开编辑器时带入的建议地址（换址提示的「编辑连接地址」），由用户保存后才生效。 */
+export type ManagerTarget = { key?: ConnectionKey; action?: "edit" | "duplicate"; host?: string };
 interface Props {
   target: ManagerTarget;
   hosts: SshHost[];
@@ -16,6 +19,8 @@ interface Props {
   problem: string;
   update: UpdateLinks;
   online: Record<string, boolean | undefined>;
+  sshConnection?: (id: string) => ConnectionState;
+  serviceConnection?: (dev: RemoteDevice) => ConnectionState;
   testOf: (id: string) => SshTestState | undefined;
   saveSsh: (host: SshHost, isNew: boolean) => Promise<void>;
   saveService: (dev: RemoteDevice, isNew: boolean) => Promise<void>;
@@ -31,12 +36,14 @@ interface Props {
 
 type Editor =
   | { mode: "new" }
-  | { mode: "ssh"; initial?: SshHost; duplicate?: boolean; parent?: ManagedDevice }
-  | { mode: "service"; initial?: RemoteDevice; parent?: ManagedDevice }
+  | { mode: "ssh"; initial?: SshHost; duplicate?: boolean; parent?: ManagedDevice; host?: string }
+  | { mode: "service"; initial?: RemoteDevice; parent?: ManagedDevice; host?: string }
   | { mode: "link" | "rename" | "review"; kind?: DeviceConnection["kind"]; parent: ManagedDevice };
 
-function edit(c: DeviceConnection, duplicate = false): Editor {
-  return c.kind === "ssh" ? { mode: "ssh", initial: c.source, duplicate } : { mode: "service", initial: c.source };
+function edit(c: DeviceConnection, duplicate = false, host?: string): Editor {
+  return c.kind === "ssh"
+    ? { mode: "ssh", initial: c.source, duplicate, host }
+    : { mode: "service", initial: c.source, host };
 }
 
 function matches(device: ManagedDevice, text: string) {
@@ -51,13 +58,68 @@ function summary(d: ManagedDevice) {
   return [ssh && (ssh > 1 ? ssh + " 条 SSH" : "SSH"), services && (services > 1 ? services + " 个服务" : "远程服务")].filter(Boolean).join(" · ");
 }
 
-function ServiceEditor({ defaultHost, initial, remotes, onSave, back }: {
-  defaultHost?: string; initial?: RemoteDevice; remotes: RemoteDevice[]; onSave: (r: RemoteDevice) => void; back: () => void;
+function ServiceEditor({ defaultHost, suggestedHost, initial, remotes, onSave, back }: {
+  defaultHost?: string; suggestedHost?: string; initial?: RemoteDevice; remotes: RemoteDevice[];
+  onSave: (r: RemoteDevice) => void; back: () => void;
 }) {
-  const [input, setInput] = useState({ host: defaultHost ?? "", port: 18700, ...initial, nickname: initial?.nickname ?? "" });
-  return <RemoteDialog embedded editing={!!initial} allowSecure input={input} onChange={setInput}
+  // 建议地址盖过原地址(来自换址提示),其余字段沿用原配置;保存前不产生任何影响
+  const [input, setInput] = useState({
+    host: defaultHost ?? "", port: 18700, ...initial,
+    ...(suggestedHost ? { host: suggestedHost } : {}), nickname: initial?.nickname ?? "",
+  });
+  return <RemoteDialog embedded editing={!!initial} original={initial} allowSecure input={input} onChange={setInput}
     existing={remotes.filter(r => r.id !== initial?.id).map(r => r.host + ":" + r.port)}
     onCancel={back} onConfirm={() => onSave({ ...input, id: initial?.id ?? crypto.randomUUID(), host: input.host.trim(), nickname: input.nickname.trim() || undefined })} />;
+}
+
+async function saveConnection(devices: ManagedDevice[], key: ConnectionKey, host: string, commit: () => Promise<void>, update: UpdateLinks) {
+  const owner = devices.find(d => d.link && d.connections.some(c => c.key === key));
+  const split = owner && !pending(owner) && !registered(owner, host);
+  await commit();
+  if (split) {
+    try { await update(links => withoutMember(links, key)); }
+    catch { return "地址已保存，设备归属待核对"; }
+  }
+}
+
+export function LinkedSshEditor(p: Pick<Props, "hosts" | "links" | "remotes" | "update" | "saveSsh"> & {
+  hostId: string; purpose: Purpose; close: (saved: boolean) => void;
+}) {
+  const [initial] = useState(() => p.hosts.find(h => h.id === p.hostId));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [warning, setWarning] = useState("");
+  const devices = inventory(p.hosts, p.remotes, p.links);
+  const key = `ssh:${p.hostId}` as const;
+  const owner = devices.find(d => d.link && d.connections.some(c => c.key === key));
+  const back = () => { if (!busy) p.close(!!warning); };
+  const save = async (host: SshHost) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const issue = await saveConnection(devices, key, host.host, () => p.saveSsh(host, false), p.update);
+      if (issue) setWarning(issue);
+      else p.close(true);
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  if (!initial || warning) return <LinkedSshNotice message={warning || "未找到该 SSH 连接，请返回并刷新密码管理。"} back={back} />;
+  return <fieldset disabled={busy} className="cred-fields" data-native-controls="">
+    {owner && !pending(owner) && <p className="dialog__hint">若改为未登记的地址，保存后该连接将成为独立设备。</p>}
+    <SshHostForm embedded initial={initial} fromCredential={p.purpose} existing={p.hosts}
+      onBack={back} backLabel="返回密码" onSave={save} />
+    {error && <p role="alert">{error}</p>}
+    {busy && <p role="status">正在保存…</p>}
+  </fieldset>;
+}
+
+function LinkedSshNotice({ message, back }: { message: string; back: () => void }) {
+  useDialogKeys({ onClose: back });
+  return <>
+    <p role="alert">{message}</p>
+    <button autoFocus className="btn btn--ghost" onClick={back}>返回密码</button>
+  </>;
 }
 
 export function DeviceManager(p: Props) {
@@ -69,13 +131,12 @@ export function DeviceManager(p: Props) {
   const [editor, setEditor] = useState<Editor | null>(() => {
     const action = p.target.action;
     const c = device?.connections.find(c => c.key === selected);
-    return c && action ? edit(c, action === "duplicate") : null;
+    return c && action ? edit(c, action === "duplicate", p.target.host) : null;
   });
   const [name, setName] = useState("");
   const [aliases, setAliases] = useState("");
   const [keep, setKeep] = useState<ConnectionKey[]>([]);
   const [member, setMember] = useState<ConnectionKey>();
-  const [more, setMore] = useState<ConnectionKey>();
   const [max, setMax] = useState(false);
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
@@ -85,7 +146,6 @@ export function DeviceManager(p: Props) {
   const show = (next: Editor | null) => {
     if (busy) return;
     setError("");
-    setMore(undefined);
     setEditor(next);
     setMember(undefined);
     setAliases(next && "parent" in next ? next.parent?.link?.alternateHosts?.join(", ") ?? "" : "");
@@ -95,7 +155,7 @@ export function DeviceManager(p: Props) {
   };
   const back = () => show(null);
   const close = () => { if (!busy) p.onClose(); };
-  useDialogKeys({ onClose: () => editor || more ? back() : close() });
+  useDialogKeys({ onClose: () => editor ? back() : close() });
   useDialogA11y(dialog);
 
   const run = async (action: () => Promise<void>) => {
@@ -109,13 +169,8 @@ export function DeviceManager(p: Props) {
   };
   const save = (key: ConnectionKey, host: string, commit: () => Promise<void>, parent?: ManagedDevice) => void run(async () => {
     if (parent && !registered(parent, host)) throw new Error("地址不同。请先在设备信息中添加同机地址，其他主机请单独建设备。");
-    const owner = devices.find(d => d.link && d.connections.some(c => c.key === key));
-    const split = owner && !pending(owner) && !registered(owner, host);
-    await commit();
-    if (split) {
-      try { await p.update(links => withoutMember(links, key)); }
-      catch { back(); throw new Error("地址已保存，设备归属待核对"); }
-    }
+    const issue = await saveConnection(devices, key, host, commit, p.update);
+    if (issue) { back(); throw new Error(issue); }
     search("");
     select(key);
     if (parent) {
@@ -128,35 +183,43 @@ export function DeviceManager(p: Props) {
     const id = c.source.id;
     const online = p.online[id];
     const test = c.kind === "ssh" ? p.testOf(id) : undefined;
-    const status = c.kind === "service" ? online ? "已连接" : online === false ? "未连接" : "连接中…"
-      : test?.status === "ok" ? "测试通过" : test?.status === "fail" ? "测试失败" : test?.status === "testing" ? "测试中…" : "";
+    const status = c.kind === "service" ? p.serviceConnection?.(c.source) ?? serviceState(c.source, online)
+      : p.sshConnection?.(id) ?? sshState(0);
+    const busy = status.tone === "busy";
+    const verify = c.kind === "service" && !online && needsCode(c.source);
     const detail = c.kind === "ssh" ? sshAuthLabel(c.source.auth) + (c.source.auth.type === "config" ? " · " + c.source.auth.alias : "") + (c.source.sudo ? " · 已配置 sudo" : "")
       : c.source.securePort ? (c.source.tlsOnly ? "WSS" : "HTTPS 验证") + " · " + c.source.securePort : c.source.verifyHttp ? "HTTP 验证" : "未启用验证";
     return <section key={c.key} className="dm-connection" aria-label={c.address}>
       <span className="dm-symbol">{c.kind === "ssh" ? <IconSsh /> : <IconGlobe />}</span>
       <div className="dm-main">
-        <div className="dm-line">
-          <strong>{c.address}</strong>
-          {status && <small role="status" data-state={test?.status ?? (online ? "ok" : "")}>{status}</small>}
+        <strong>{c.address}</strong>
+        <div className="dm-meta">
+          <small className="dm-state" role="status" data-state={status.tone}>{status.label}</small>
+          <small>{c.source.nickname && c.source.nickname !== d.name && c.source.nickname + " · "}{detail}</small>
         </div>
-        <small>{c.source.nickname && c.source.nickname !== d.name && c.source.nickname + " · "}{detail}</small>
-        {test?.status === "fail" && <p role="alert">{test.message}</p>}
+        {status.message && <p role="alert">{status.message}</p>}
+        {test && <div className="dm-feedback" role={test.status === "fail" ? "alert" : "status"} data-state={test.status}>
+          {test.status === "testing" ? "正在测试连接…" : test.status === "ok" ? "上次测试通过" : "测试失败" + (test.message ? " · " + test.message : "")}
+        </div>}
+      </div>
+      <div className="dm-toolbar">
         <div className="dm-actions">
           {c.kind === "ssh" ? <>
-            <button className="btn" onClick={() => { close(); p.onOpen(id); }}>打开终端</button>
+            <button className="btn" disabled={busy} onClick={() => { close(); p.onOpen(id); }}>打开终端</button>
             <button className="btn btn--ghost" disabled={test?.status === "testing"} onClick={() => p.onTest(c.source)}>测试连接</button>
           </> : <>
-            <button className="btn" onClick={() => online ? p.onDisconnect(c.source) : p.onReconnect(c.source)}>{online ? "断开" : "连接"}</button>
-            <button className="btn btn--ghost" onClick={() => p.onVerify(c.source)}>访问验证</button>
+            <button className="btn" disabled={busy} onClick={() => online ? p.onDisconnect(c.source) : p.onReconnect(c.source)}>
+              {online ? "断开" : verify ? "验证并连接" : "连接"}
+            </button>
+            {!verify && <button className="btn btn--ghost" disabled={busy} onClick={() => p.onVerify(c.source)}>访问验证</button>}
           </>}
-          <button className="btn btn--ghost" onClick={() => show(edit(c))}>编辑</button>
-          <button aria-label="更多操作" className="icon-btn" aria-expanded={more === c.key} onClick={() => setMore(more === c.key ? undefined : c.key)}><IconMore /></button>
         </div>
-        {more === c.key && <div className="dm-actions dm-extra">
-          {c.kind === "ssh" && <button className="btn btn--ghost" onClick={() => show(edit(c, true))}>复制为新设备</button>}
-          {d.link && !pending(d) && <button className="btn btn--ghost" onClick={() => void run(() => p.update(links => withoutMember(links, c.key)))}>拆为独立设备</button>}
-          <button className="btn btn--ghost dm-danger" onClick={() => c.kind === "ssh" ? p.onDelete(c.source) : p.onRemove(c.source)}>删除连接</button>
-        </div>}
+        <div className="dm-management">
+          <button className="icon-btn" title="编辑" aria-label="编辑" onClick={() => show(edit(c))}><IconEdit /></button>
+          {c.kind === "ssh" && <button className="icon-btn" title="复制为新设备" aria-label="复制为新设备" onClick={() => show(edit(c, true))}><IconCopy /></button>}
+          {d.link && !pending(d) && <button className="icon-btn" title="拆为独立设备" aria-label="拆为独立设备" onClick={() => void run(() => p.update(links => withoutMember(links, c.key)))}><IconUnlink /></button>}
+          <button className="icon-btn dm-danger" title="删除连接" aria-label="删除连接" onClick={() => c.kind === "ssh" ? p.onDelete(c.source) : p.onRemove(c.source)}><IconTrash /></button>
+        </div>
       </div>
     </section>;
   }
@@ -167,12 +230,12 @@ export function DeviceManager(p: Props) {
   </div>;
 
   function content() {
-    if (editor?.mode === "ssh") return <SshHostForm defaultHost={editor.parent && primary(editor.parent)} embedded initial={editor.initial ?? null} existing={p.hosts}
+    if (editor?.mode === "ssh") return <SshHostForm links={p.links} defaultHost={editor.parent && primary(editor.parent)} suggestedHost={editor.host} embedded initial={editor.initial ?? null} existing={p.hosts}
       duplicate={editor.duplicate} onBack={back} backLabel="取消" onSave={h => {
         const host = { ...h, id: h.id || crypto.randomUUID() };
         save(`ssh:${host.id}`, host.host, () => p.saveSsh(host, !h.id), editor.parent);
       }} />;
-    if (editor?.mode === "service") return <ServiceEditor defaultHost={editor.parent && primary(editor.parent)} remotes={p.remotes} initial={editor.initial}
+    if (editor?.mode === "service") return <ServiceEditor defaultHost={editor.parent && primary(editor.parent)} suggestedHost={editor.host} remotes={p.remotes} initial={editor.initial}
       back={back} onSave={r => save(`service:${r.id}`, r.host, () => p.saveService(r, !editor.initial), editor.parent)} />;
     if (editor?.mode === "review") {
       const d = editor.parent;
@@ -289,7 +352,7 @@ export function DeviceManager(p: Props) {
       <div className="dlg-settings__body">
         <nav className="dlg-settings__toc dm-nav" aria-label="设备列表" data-own-enter="">
           <div className="dm-tools">
-            <input className="field" aria-label="搜索设备" placeholder="搜索设备、地址或账号" value={query} disabled={!!editor || busy} onChange={e => {search(e.target.value); setMore(undefined);}} />
+            <input className="field" aria-label="搜索设备" placeholder="搜索设备、地址或账号" value={query} disabled={!!editor || busy} onChange={e => search(e.target.value)} />
           </div>
           <button className="btn btn--ghost dm-create" disabled={!!editor || busy} onClick={() => show({ mode: "new" })}><IconPlus />新建设备</button>
           <div className="dm-items">

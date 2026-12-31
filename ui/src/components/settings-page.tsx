@@ -24,12 +24,15 @@ import {
   type FilteredCategory, type SettingItemDef, type SettingsCategoryId,
 } from "./settings-registry";
 
+import type { DeviceLink } from "../device-links";
 import { InteractiveCredentials } from "./credentials";
 import "./settings-page.css";
 
 const CATEGORY_ICONS = { connection: <IconServer />, "remote-access": <IconLock />, credentials: <IconKey />, appearance: <IconShirt />, shortcuts: <IconKeyboard />, about: <IconInfo /> };
 
 export function SettingsPage({
+  renderHost,
+  links,
   initialCategory,
   version,
   connConfig,
@@ -43,6 +46,8 @@ export function SettingsPage({
 }: {
   /** 打开时落到的分类（齿轮菜单/快捷键入口各自指定） */
   initialCategory: SettingsCategoryId;
+  renderHost?: React.ComponentProps<typeof InteractiveCredentials>["renderHost"];
+  links?: DeviceLink[];
   version: string;
   connConfig: ConnConfig;
   srvSettings: SrvSettings | null;
@@ -184,6 +189,7 @@ export function SettingsPage({
           setError(r.reason); // 保持录制，让用户重按
         }
       } else if (e.key === "Escape") {
+        if (dialogRef.current?.querySelector(".cred-linked-ssh")) return;
         if (downloading) return; // 更新流程中不关页（进度指示消失会误暗示已取消）
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -278,7 +284,7 @@ export function SettingsPage({
                 {c.items
                   .filter((it) => it.control !== "about-block" && !it.control.startsWith("shortcut-"))
                   .map((item) => (
-                    item.control === "credentials" ? <InteractiveCredentials key={item.id} backRef={credentialBack} /> :
+                    item.control === "credentials" ? <InteractiveCredentials renderHost={renderHost} links={links} key={item.id} backRef={credentialBack} /> :
                     item.control === "srv-access" ? <AccessSettings key={item.id} /> : <SettingRow key={item.id} item={item}>
                       {renderControl(item)}
                     </SettingRow>

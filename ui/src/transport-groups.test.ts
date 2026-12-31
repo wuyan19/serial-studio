@@ -34,8 +34,8 @@ describe("shared configuration transports", () => {
     vi.stubGlobal("window", { crypto: globalThis.crypto });
     Socket.instances = [];
   });
-  afterEach(() => {
-    transports.forEach((transport) => transport.dispose());
+  afterEach(async () => {
+    await Promise.all(transports.map((transport) => transport.dispose()));
     transports.length = 0;
     clearMocks();
     vi.useRealTimers();
@@ -49,6 +49,50 @@ describe("shared configuration transports", () => {
     socket.open();
     return { transport, socket };
   }
+
+  it("waits for a late listener and unregisters it exactly once on disposal", async () => {
+    let finish!: (id: number) => void;
+    const late = new Promise<number>((resolve) => { finish = resolve; });
+    const removed: number[] = [];
+    mockIPC((command, args) => {
+      const { event, eventId } = args as { event: string; eventId: number };
+      if (command === "plugin:event|listen") return event === "serial-opened" ? late : 1;
+      if (command === "plugin:event|unlisten") removed.push(eventId);
+    });
+    const local = new LocalTransport();
+    transports.push(local);
+    await vi.advanceTimersByTimeAsync(0);
+    const cleanup = local.dispose();
+    expect(local.dispose()).toBe(cleanup);
+    finish(42);
+    await cleanup;
+    expect(removed.filter((id) => id === 42)).toHaveLength(1);
+    expect(removed).toHaveLength(3); // 两个配置事件和已开始注册的首个串口事件
+  });
+
+  it("forwards address notices only to local address handlers and drops them on unsubscribe", async () => {
+    const remote = new RemoteTransport("127.0.0.1", 18700, "remote");
+    transports.push(remote);
+    mockIPC(vi.fn(), { shouldMockEvents: true });
+    const local = new LocalTransport();
+    transports.push(local);
+    await vi.advanceTimersByTimeAsync(0);
+    const seen = vi.fn();
+    const remoteSeen = vi.fn();
+    const off = local.onAddress(seen);
+    remote.onAddress(remoteSeen);
+    const notice = {
+      kind: "ssh", id: "h1", origin: "session", host: "192.0.2.20", reason: "连接超时",
+      candidates: [{ ip: "192.0.2.42", interface: 9, reachable: true, ambiguous: false, source: "arp", observedAt: 1 }],
+    };
+    await emit("device-address", notice);
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(seen.mock.calls[0][0]).toMatchObject({ kind: "ssh", candidates: [{ ip: "192.0.2.42" }] });
+    expect(remoteSeen).not.toHaveBeenCalled();
+    off();
+    await emit("device-address", notice);
+    expect(seen).toHaveBeenCalledTimes(1);
+  });
 
   it("matches concurrent SSH lookups by request and sends only registered IDs", async () => {
     const { transport, socket } = remote();
@@ -220,8 +264,8 @@ describe("SSH file transports", () => {
     vi.stubGlobal("window", { crypto: globalThis.crypto });
     Socket.instances = [];
   });
-  afterEach(() => {
-    transport?.dispose();
+  afterEach(async () => {
+    await transport?.dispose();
     transport = undefined;
     clearMocks(); vi.useRealTimers(); vi.unstubAllGlobals();
   });

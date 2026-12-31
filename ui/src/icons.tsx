@@ -52,6 +52,14 @@ export function IconLink({ className }: IconProps) {
   );
 }
 
+export function IconUnlink({ className }: IconProps) {
+  return (
+    <Svg className={className}>
+      <path d="m7 11-2 2a4.25 4.25 0 0 0 6 6l2-2M17 13l2-2a4.25 4.25 0 0 0-6-6l-2 2M3 8h3M8 3v3M16 18v3M18 16h3" />
+    </Svg>
+  );
+}
+
 /** Macros. */
 export function IconBolt({ className }: IconProps) {
   return (

@@ -1,5 +1,6 @@
 /** 组件目录 barrel：App 只从 "./components" 导入，不感知内部分文件。 */
 export { ActivityIcon, CompositePortLabel, ConfigRow, GroupHead, InlineAliasInput, PortLabel, useDialogKeys, useEscClose } from "./primitives";
+export { AddressNoticeDialog, RecoveredAddress } from "./address-notice";
 export { ContextMenu, type ContextMenuItem } from "./context-menu";
 export { GroupView, SearchBar, TermView } from "./term";
 export {
