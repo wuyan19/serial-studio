@@ -136,6 +136,8 @@ text 模式自动追加换行的逻辑**只此一处**:`ss-core::macros::encode_
 
 别名写入的唯一入口是 `set_alias_and_notify`(写 ports.json + 发 meta_bus)。`PortView` 的 `serde(flatten)` 契约要求线上 JSON 扁平为 `{name,opened,holders,alias?,kind?,instance?,device?}`——改 `PortInfo`/`PortView` 字段要顾全前端 `PortInfo` 接口(结构化字段全部可缺省,旧版对端解析新版上报得 None)。
 
+**密码本体不落 JSON**:`ss-credentials::vault`(`crates/credentials/src/vault.rs`)按平台接系统凭据库——Windows Credential Manager(`Cred*W`)/ macOS 钥匙串(`security-framework`)/ Linux Secret Service(`secret-service`,gnome-keyring / KWallet);配置目录的 `credentials.json` 只有名称、用途等元数据。三平台共用 `put/read/remove` 三个同步函数与条目键(`SerialStudio/...`),`Registry` 层不感知平台。**Linux 的 D-Bus 调用必须留在 vault 的专用线程上**——调用点多数在 tokio 运行时内,zbus 阻塞 API 不能直接跑在那些线程;解锁框无人应答 120s 超时放弃,不留下孤儿条目;守护进程重启后旧加密会话失效(`NoSession`),当场重连重试一次。未接入的平台明确报错,不降级为明文。
+
 ## 关键不变量(改代码时守住)
 
 - **`ss-core` 零 UI/服务/网络依赖**——保可测试性(线协议知识只住 `server/src/protocol.rs`)。
