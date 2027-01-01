@@ -113,20 +113,22 @@ impl Fixture {
             }),
         ));
         let state = AppState {
+            connections: Default::default(),
+            runtime: device_runtime::DeviceRuntime {
+                storage: None,
+                manager,
+                event_bus,
+                meta_bus: Arc::new(meta),
+                devices: devices.clone(),
+                ssh,
+                addresses,
+                instance_id: "access-fixture".into(),
+            },
             access: Default::default(),
             port_groups: Arc::new(PortGroupsStore::memory("access-fixture")),
-            manager,
-            event_bus,
-            meta_bus: Arc::new(meta),
-            script_bus: Arc::new(scripts),
-            enable_scripting: Default::default(),
-            script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            mcp: ss_server::studio_mcp(),
+            scripts: ss_server::ScriptHost { script_bus: Arc::new(scripts), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
             kickers: Default::default(),
-            script_runs: Default::default(),
-            devices,
-            ssh,
-            addresses,
-            instance_id: "access-fixture".into(),
             mcp_extensions: Vec::new(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

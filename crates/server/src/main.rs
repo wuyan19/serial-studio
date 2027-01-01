@@ -3,7 +3,7 @@
 //! GUI 模式由 ss-tauri 提供（它在 Tauri 窗口内启动同一套路由）。
 
 use clap::Parser;
-use ss_server::{create_state, settings, supervisor::ServiceSupervisor};
+use ss_server::{create_state_in, settings, supervisor::ServiceSupervisor};
 
 #[derive(Parser)]
 #[command(
@@ -34,19 +34,21 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    let storage = ss_server::config::studio().map_err(anyhow::Error::msg)?;
+    storage.install_host().map_err(anyhow::Error::msg)?;
     let settings = settings::Settings {
         ws_host: args.host,
         ws_port: args.port,
         telnet_port: args.telnet_port,
         ..settings::load()
     };
-    let supervisor = ServiceSupervisor::new(create_state());
+    let supervisor = ServiceSupervisor::new(create_state_in(&storage));
     supervisor
         .start_headless(&settings)
         .await
         .map_err(anyhow::Error::msg)?;
     shutdown_signal().await;
-    supervisor.stop().await;
+    supervisor.shutdown().await.map_err(anyhow::Error::msg)?;
     Ok(())
 }
 

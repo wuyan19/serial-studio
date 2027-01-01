@@ -1,3 +1,7 @@
+# Workspace scope
+
+DeviceCore is now a pinned Git dependency. Run core tests and edit core, credentials, device, runtime and service sources in its own checkout. The original path references below describe the pre-split layout. This workspace owns server, tauri-app, appimage-updater and ui.
+
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.

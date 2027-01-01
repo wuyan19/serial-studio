@@ -20,10 +20,7 @@ SSH 登录远端 Linux、或把开发板经远程设备协议级联进来，后�
 
 ---
 
-> **姊妹项目 —— [devicerack](crates/devicerack/README.zh-CN.md)。** 本仓库在一套 Rust 底座上
-> 承载两个产品：Serial Studio（本 README，连接侧的串口/SSH 调试工作台）与 devicerack——
-> 设备侧的网络设备管理平台（设备注册表、拓扑、独占租约、设备本体论 MCP 工具面；独立 UI
-> 与桌面壳见 `ui-rack/`、`crates/devicerack-tauri/`）。
+> 本候选分支依赖私有 DeviceCore。构建前需获得 wuyan19/device-core 读取权限，配置 Git 登录并设置 CARGO_NET_GIT_FETCH_WITH_CLI=true。DeviceRack 已独立维护。
 
 ---
 
@@ -77,8 +74,7 @@ Tauri 2 · Rust（edition 2021，axum、serialport、tokio）· React 18 · Type
 
 ## 🚀 快速开始
 
-在仓库根目录运行以下命令。根目录的 `.taurignore` 让 Tauri 默认选择 Serial Studio。
-如需启动 devicerack，请进入 `crates/devicerack-tauri` 目录运行 `cargo tauri dev`。
+在仓库根目录运行以下命令。
 
 ```bash
 # 安装前端依赖
@@ -211,7 +207,7 @@ claude mcp add --scope user --transport http SerialStudio http://<host>:18700/mc
 ```
 serial-studio/
 ├─ crates/
-│  ├─ core/        # ss-core: 串口管理器 + 端口占有权 + 宏 + 脚本引擎
+│  ├─ appimage-updater/
 │  ├─ server/      # ss-server: axum WS/MCP/Telnet/SSH/设备级联 + 内嵌 SPA
 │  └─ tauri-app/   # serial-studio: Tauri 外壳（控制面）
 ├─ ui/             # React + TS + Vite 前端

@@ -1313,45 +1313,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "devicerack"
-version = "0.1.0"
+name = "device-runtime"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/wuyan19/device-core.git?rev=556397baf12935780b1a2ad279c491aecc8e685b#556397baf12935780b1a2ad279c491aecc8e685b"
 dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "dirs",
- "futures-util",
- "mime_guess",
- "rust-embed",
- "serde",
- "serde_json",
  "ss-core",
- "ss-server",
+ "ss-device",
  "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
-name = "devicerack-desktop"
-version = "0.26.2"
+name = "device-service"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/wuyan19/device-core.git?rev=556397baf12935780b1a2ad279c491aecc8e685b#556397baf12935780b1a2ad279c491aecc8e685b"
 dependencies = [
  "anyhow",
  "axum",
- "clap",
- "devicerack",
- "dirs",
- "rfd",
- "ss-server",
- "tauri",
- "tauri-build",
+ "bytes",
+ "chrono",
+ "device-runtime",
+ "futures-util",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "rmcp",
+ "russh",
+ "serde",
+ "serde_json",
+ "ss-core",
+ "ss-credentials",
+ "ss-device",
  "tokio",
+ "tokio-rustls",
  "tracing",
- "tracing-subscriber",
- "windows-sys 0.61.2",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -5556,7 +5552,8 @@ dependencies = [
 
 [[package]]
 name = "ss-core"
-version = "0.26.2"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/wuyan19/device-core.git?rev=556397baf12935780b1a2ad279c491aecc8e685b#556397baf12935780b1a2ad279c491aecc8e685b"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5570,6 +5567,7 @@ dependencies = [
  "ss-credentials",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tracing",
  "windows-registry",
  "windows-sys 0.61.2",
@@ -5578,13 +5576,13 @@ dependencies = [
 
 [[package]]
 name = "ss-credentials"
-version = "0.26.2"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/wuyan19/device-core.git?rev=556397baf12935780b1a2ad279c491aecc8e685b#556397baf12935780b1a2ad279c491aecc8e685b"
 dependencies = [
  "secret-service",
  "security-framework",
  "serde",
  "serde_json",
- "tokio",
  "uuid",
  "windows-sys 0.61.2",
  "zbus",
@@ -5593,7 +5591,8 @@ dependencies = [
 
 [[package]]
 name = "ss-device"
-version = "0.26.2"
+version = "0.1.0-rc.1"
+source = "git+https://github.com/wuyan19/device-core.git?rev=556397baf12935780b1a2ad279c491aecc8e685b#556397baf12935780b1a2ad279c491aecc8e685b"
 dependencies = [
  "dirs",
  "futures-util",
@@ -5627,8 +5626,9 @@ dependencies = [
  "anyhow",
  "axum",
  "bytes",
- "chrono",
  "clap",
+ "device-runtime",
+ "device-service",
  "dirs",
  "futures-util",
  "hex",
@@ -5636,7 +5636,6 @@ dependencies = [
  "hyper-util",
  "mime_guess",
  "rand 0.10.3",
- "rmcp",
  "russh",
  "russh-sftp",
  "rust-embed",
@@ -6513,7 +6512,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

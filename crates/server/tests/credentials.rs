@@ -203,6 +203,7 @@ async fn vault_migration_approval_and_echo_isolation() {
         *credential_id = saved[0].sudo.as_ref().unwrap().id.clone();
     }
     assert!(ssh::managed::save(&state.ssh, wrong, true, Some(&fp)).is_err());
+    grant_ownership::check(state.clone(),true).await;
     let args = json!({"port":"device::shell","action":"sudo_check"});
     let mut spoof = args.clone();
     spoof["token"] = json!("attacker");
@@ -633,3 +634,8 @@ fn prompt(host: &SshHostRecord) -> zeroize::Zeroizing<String> {
     let len = secret.iter().position(|x| *x == 0).unwrap();
     Zeroizing::new(String::from_utf16(&secret[..len]).expect("invalid input encoding"))
 }
+
+#[path = "common/grant_ownership.rs"]
+mod grant_ownership;
+#[path = "common/mcp_client.rs"]
+mod mcp_client;

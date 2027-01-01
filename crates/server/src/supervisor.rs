@@ -9,22 +9,16 @@ use crate::access::{AccessConfig, AccessScope};
 use crate::settings::Settings;
 use crate::telnet::TelnetHandle;
 use crate::{create_router, create_secure_router, AppState};
+use device_service::listener::{self, bind_https, HttpHandle, HttpsHandle};
 use serde::Serialize;
-use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch, Mutex};
-use tokio::task::JoinHandle;
+use tokio::sync::Mutex;
 use tokio_rustls::TlsAcceptor;
-
-#[path = "tls.rs"]
-mod tls;
-
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn validate_tls(config: &AccessConfig) -> Result<(), String> {
     config.validate()?;
     if config.https_available() {
-        tls::acceptor(config)?;
+        listener::acceptor(config)?;
     }
     Ok(())
 }
@@ -40,30 +34,6 @@ struct ServiceInstance {
     telnet: Option<TelnetHandle>,
 }
 
-struct HttpsHandle {
-    port: u16,
-    acceptor: watch::Sender<TlsAcceptor>,
-    server: HttpHandle,
-}
-
-struct HttpHandle {
-    shutdown: oneshot::Sender<()>,
-    join: JoinHandle<()>,
-}
-
-impl HttpHandle {
-    async fn stop(mut self) {
-        let _ = self.shutdown.send(());
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut self.join)
-            .await
-            .is_err()
-        {
-            self.join.abort();
-            let _ = self.join.await;
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ServiceStatus {
     pub running: bool,
@@ -74,13 +44,9 @@ pub struct ServiceStatus {
 pub struct ServiceSupervisor {
     state: AppState,
     current: Mutex<Option<ServiceInstance>>,
-    /// 路由工厂（返回 plain/secure 一对）。缺省 None = 内置 create_router /
-    /// create_secure_router；二次宿主（devicerack）注入自己的组合路由
-    /// （拓扑域 + 自家 SPA fallback）——服务生命周期共享，路由归属各产品。
+    /// 可选的 plain/secure 路由工厂，保留已有宿主 API。
     router_factory: Option<std::sync::Arc<dyn Fn() -> (axum::Router, axum::Router) + Send + Sync>>,
-    /// Telnet 通道服务开关。连接侧产品（serial-studio）开；设备侧平台
-    /// （devicerack）不开——Telnet 是串口工具的访问通道，且默认端口与
-    /// serial-studio 常同机冲突。
+    /// 独立于访问策略的 Telnet 开关。
     telnet_enabled: bool,
 }
 
@@ -108,6 +74,27 @@ impl ServiceSupervisor {
     pub fn without_telnet(mut self) -> Self {
         self.telnet_enabled = false;
         self
+    }
+
+    /// Terminal shutdown only. Listener restarts retain the runtime.
+    pub async fn drain_connections(&self) -> Result<(), String> {
+        self.state.connections.cancel();
+        self.stop().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.state.connections.shutdown(),
+        )
+        .await
+        .map_err(|_| "WS / MCP / Telnet session cleanup timed out".to_owned())
+    }
+
+    pub async fn shutdown(&self) -> Result<(), String> {
+        let drained = self.drain_connections().await;
+        let closed = self.state.runtime.close().await;
+        match (drained, closed) {
+            (Err(a), Err(b)) => Err(format!("{a}, {b}")),
+            (a, b) => a.and(b),
+        }
     }
 
     pub fn state(&self) -> &AppState {
@@ -140,7 +127,7 @@ impl ServiceSupervisor {
         let access = self.state.access.config();
         access.validate()?;
         let https = if access.https_available() {
-            let acceptor = tls::acceptor(&access)?;
+            let acceptor = listener::acceptor(&access)?;
             let listener = bind_https(&settings.ws_host, access.tls_port).await?;
             Some((listener, acceptor))
         } else {
@@ -156,41 +143,34 @@ impl ServiceSupervisor {
             .await
             .map_err(|e| format!("WS 绑定 {} 失败: {}", ws_addr, e))?;
 
-        let (telnet_addr, telnet) = if !self.telnet_enabled
-            || (access.enabled && access.scope == AccessScope::All)
-        {
-            (None, None)
-        } else {
-            let addr = format!("{}:{}", settings.ws_host, settings.telnet_port);
-            match crate::telnet::start_telnet(addr.clone(), self.state.clone()).await {
-                Ok(handle) => (Some(addr), Some(handle)),
-                Err(e) if telnet_optional => {
-                    tracing::error!("Telnet 绑定 {addr} 失败：{e}");
-                    (None, None)
+        let (telnet_addr, telnet) =
+            if !self.telnet_enabled || (access.enabled && access.scope == AccessScope::All) {
+                (None, None)
+            } else {
+                let addr = format!("{}:{}", settings.ws_host, settings.telnet_port);
+                match crate::telnet::start_telnet(addr.clone(), self.state.clone()).await {
+                    Ok(handle) => (Some(addr), Some(handle)),
+                    Err(e) if telnet_optional => {
+                        tracing::error!("Telnet 绑定 {addr} 失败：{e}");
+                        (None, None)
+                    }
+                    Err(e) => return Err(format!("Telnet 绑定 {addr} 失败：{e}")),
                 }
-                Err(e) => return Err(format!("Telnet 绑定 {addr} 失败：{e}")),
-            }
-        };
+            };
 
+        let ws_addr = if settings.ws_port == 0 {
+            listener
+                .local_addr()
+                .map_err(|e| e.to_string())?
+                .to_string()
+        } else {
+            ws_addr
+        };
         let app = match &self.router_factory {
             Some(f) => f().0,
             None => create_router(self.state.clone()),
         };
-        let (ws_shutdown, ws_shutdown_rx) = oneshot::channel();
-        let ws_addr_for_log = ws_addr.clone();
-        let ws_join = tokio::spawn(async move {
-            tracing::info!("WS/MCP: ws://{}/ws · /mcp · /api/ports", ws_addr_for_log);
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .tcp_nodelay(true)
-            .with_graceful_shutdown(async {
-                let _ = ws_shutdown_rx.await;
-            })
-            .await;
-        });
-
+        let ws = listener::serve_http(listener, app, &ws_addr);
         let https =
             https.map(|(listener, acceptor)| self.serve_https(listener, access.tls_port, acceptor));
 
@@ -199,10 +179,7 @@ impl ServiceSupervisor {
             ws_addr,
             telnet_addr,
             telnet_port: settings.telnet_port,
-            ws: HttpHandle {
-                shutdown: ws_shutdown,
-                join: ws_join,
-            },
+            ws,
             https,
             telnet,
         })
@@ -213,15 +190,7 @@ impl ServiceSupervisor {
             Some(f) => f().1,
             None => create_secure_router(self.state.clone()),
         };
-        let (shutdown, receiver) = oneshot::channel();
-        let (acceptor, acceptor_rx) = watch::channel(acceptor);
-        tracing::info!("HTTPS/WSS listening on port {port}");
-        let join = tokio::spawn(tls::serve(listener, acceptor_rx, app, receiver));
-        HttpsHandle {
-            port,
-            acceptor,
-            server: HttpHandle { shutdown, join },
-        }
+        listener::serve_https(app, listener, port, acceptor)
     }
 
     pub async fn configure_access(
@@ -233,7 +202,7 @@ impl ServiceSupervisor {
         config.validate()?;
         let acceptor = config
             .https_available()
-            .then(|| tls::acceptor(&config))
+            .then(|| listener::acceptor(&config))
             .transpose()?;
         let Some(instance) = current.as_mut() else {
             self.state.access.configure(config)?;
@@ -344,10 +313,4 @@ async fn stop_instance(instance: ServiceInstance) {
     };
     tokio::join!(instance.ws.stop(), https, telnet);
     tracing::info!("服务已停止（WS {}）", instance.ws_addr);
-}
-
-async fn bind_https(host: &str, port: u16) -> Result<TcpListener, String> {
-    TcpListener::bind((host, port))
-        .await
-        .map_err(|e| format!("HTTPS 绑定 {host}:{port} 失败：{e}"))
 }

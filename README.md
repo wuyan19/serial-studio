@@ -23,11 +23,7 @@ repetitive exchanges as macros, and label ports with device aliases.
 
 ---
 
-> **Sister project — [devicerack](crates/devicerack/README.md).** This repository hosts two
-> products on one core: Serial Studio (this README, the connection-side serial & SSH workbench)
-> and devicerack, a device-side network-device management platform (device registry, topologies,
-> occupancy leases, device-ontology MCP tools; own UI and desktop shell under `ui-rack/` and
-> `crates/devicerack-tauri/`).
+> This candidate requires read access to private wuyan19/device-core. Configure Git authentication and set CARGO_NET_GIT_FETCH_WITH_CLI=true. DeviceRack is maintained separately.
 
 ---
 
@@ -85,8 +81,7 @@ Tauri 2 · Rust (edition 2021, axum, serialport, tokio) · React 18 · TypeScrip
 
 ## 🚀 Getting started
 
-Run these commands from the repository root, where `.taurignore` makes Serial Studio
-the default Tauri app. To launch devicerack, run `cargo tauri dev` from `crates/devicerack-tauri`.
+Run these commands from the repository root.
 
 ```bash
 # install frontend dependencies
@@ -241,7 +236,7 @@ rule applies.
 ```
 serial-studio/
 ├─ crates/
-│  ├─ core/        # ss-core: serial manager + port ownership + macros + script engine
+│  ├─ appimage-updater/
 │  ├─ server/      # ss-server: axum WS/MCP/Telnet/SSH/device cascade + embedded SPA
 │  └─ tauri-app/   # serial-studio: Tauri shell (control plane)
 ├─ ui/             # React + TS + Vite frontend

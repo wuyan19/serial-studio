@@ -61,7 +61,7 @@ pub async fn start_telnet(addr: String, state: AppState) -> anyhow::Result<Telne
                         Ok((stream, peer)) => {
                             tracing::info!("telnet 客户端连接: {}", peer);
                             let state = state.clone();
-                            tokio::spawn(async move {
+                            state.connections.clone().spawn(async move {
                                 if let Err(e) = handle_client(stream, state).await {
                                     tracing::warn!("telnet 客户端错误: {}", e);
                                 }
@@ -109,7 +109,7 @@ async fn handle_session(mut stream: TcpStream, state: &AppState) -> anyhow::Resu
             .collect();
     let open: Vec<(String, Option<String>)> = open_keys
         .into_iter()
-        .filter(|k| !crate::access_http::restricted(state, k))
+        .filter(|k| !crate::restricted(state, k))
         .map(|k| {
             let alias = aliases.get(&k).cloned().flatten();
             (k, alias)
@@ -162,7 +162,7 @@ async fn handle_session(mut stream: TcpStream, state: &AppState) -> anyhow::Resu
                 // 名称路径:canon_key 后须为已开且未断开的口
                 let key = state.manager.canon_key(typed);
                 if !key.is_empty()
-                    && !crate::access_http::restricted(state, &key)
+                    && !crate::restricted(state, &key)
                     && state.manager.is_open_canonical(&key).await
                     && !state.manager.is_disconnected_canonical(&key).await
                 {
@@ -196,7 +196,7 @@ async fn handle_session(mut stream: TcpStream, state: &AppState) -> anyhow::Resu
 
     // 选中后统一复查(两条路径汇合):菜单是快照,选择瞬间口可能已被关或设备
     // 断开——不复查则 event_fut 订阅到不存在的口,会话表现为连上但完全无响应
-    if crate::access_http::restricted(state, &port)
+    if crate::restricted(state, &port)
         || !state.manager.is_open_canonical(&port).await || state.manager.is_disconnected_canonical(&port).await {
         farewell(
             &mut stream,

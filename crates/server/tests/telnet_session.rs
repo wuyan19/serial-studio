@@ -70,31 +70,33 @@ async fn boot() -> (
     ));
     devices.bind(Arc::downgrade(&devices));
     let state = AppState {
+        connections: Default::default(),
+        runtime: device_runtime::DeviceRuntime {
+            storage: None,
+            manager: manager.clone(),
+            event_bus: event_bus.clone(),
+            meta_bus: Arc::new(meta_tx),
+            devices: devices.clone(),
+            ssh: Arc::new(ss_server::ssh::SshManager::empty()),
+            addresses: Arc::new(ss_server::address::AddressResolver::new(
+                Arc::new(ss_server::device::DeviceClientManager::empty(
+                    tokio::sync::broadcast::channel(16).0,
+                    "inst-telnet-session",
+                )),
+                Arc::new(ss_server::ssh::SshManager::empty()),
+                tokio::sync::broadcast::channel(16).0,
+                "inst-telnet-session".into(),
+            )),
+            instance_id: "inst-telnet-session".into(),
+        },
         access: Default::default(),
         port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory(
             "test-server",
         )),
         mcp_extensions: Vec::new(),
-        manager: manager.clone(),
-        event_bus: event_bus.clone(),
-        meta_bus: Arc::new(meta_tx),
-        script_bus: Arc::new(script_tx),
-        enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        mcp: ss_server::studio_mcp(),
+        scripts: ss_server::ScriptHost { script_bus: Arc::new(script_tx), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
         kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        devices,
-        ssh: Arc::new(ss_server::ssh::SshManager::empty()),
-        addresses: Arc::new(ss_server::address::AddressResolver::new(
-            Arc::new(ss_server::device::DeviceClientManager::empty(
-                tokio::sync::broadcast::channel(16).0,
-                "inst-telnet-session",
-            )),
-            Arc::new(ss_server::ssh::SshManager::empty()),
-            tokio::sync::broadcast::channel(16).0,
-            "inst-telnet-session".into(),
-        )),
-        instance_id: "inst-telnet-session".into(),
     };
     // 选一个空闲端口（bind 0 后立刻让出，存在极小竞争窗口，本机测试可接受）
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();

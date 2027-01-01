@@ -110,28 +110,30 @@ async fn boot_as(echo: bool, inst: &'static str) -> Instance {
     let manager = Arc::new(SerialManager::new(event_bus.clone(), opener));
     let access = Arc::new(AccessControl::default());
     let state = AppState {
+        connections: Default::default(),
+        runtime: device_runtime::DeviceRuntime {
+            storage: None,
+            manager: manager.clone(),
+            event_bus,
+            meta_bus: Arc::new(meta_tx.clone()),
+            devices: Arc::clone(&devices),
+            ssh,
+            addresses: Arc::new(ss_server::address::AddressResolver::new(
+                Arc::clone(&devices),
+                Arc::new(ss_server::ssh::SshManager::empty()),
+                meta_tx,
+                inst.into(),
+            )),
+            instance_id: inst.into(),
+        },
         access: Arc::clone(&access),
         port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory(
             "test-server",
         )),
         mcp_extensions: Vec::new(),
-        manager: manager.clone(),
-        event_bus,
-        meta_bus: Arc::new(meta_tx.clone()),
-        script_bus: Arc::new(script_tx),
-        enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        mcp: ss_server::studio_mcp(),
+        scripts: ss_server::ScriptHost { script_bus: Arc::new(script_tx), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
         kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        addresses: Arc::new(ss_server::address::AddressResolver::new(
-            Arc::clone(&devices),
-            Arc::new(ss_server::ssh::SshManager::empty()),
-            meta_tx,
-            inst.into(),
-        )),
-        devices: Arc::clone(&devices),
-        ssh,
-        instance_id: inst.into(),
     };
     let app = create_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

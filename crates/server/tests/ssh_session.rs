@@ -497,28 +497,30 @@ async fn boot_ws() -> (String, Arc<SshManager>) {
     devices.bind(Arc::downgrade(&devices));
     let ssh = Arc::new(SshManager::from_registry());
     let state = AppState {
+        connections: Default::default(),
+        runtime: device_runtime::DeviceRuntime {
+            storage: None,
+            manager,
+            event_bus,
+            meta_bus: Arc::new(meta_tx.clone()),
+            devices: devices.clone(),
+            ssh: Arc::clone(&ssh),
+            addresses: Arc::new(ss_server::address::AddressResolver::new(
+                Arc::clone(&devices),
+                Arc::new(ss_server::ssh::SshManager::empty()),
+                meta_tx,
+                "inst-ssh-ws".into(),
+            )),
+            instance_id: "inst-ssh-ws".into(),
+        },
         access: Default::default(),
         port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory(
             "test-server",
         )),
         mcp_extensions: Vec::new(),
-        manager,
-        event_bus,
-        meta_bus: Arc::new(meta_tx.clone()),
-        script_bus: Arc::new(script_tx),
-        enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        mcp: ss_server::studio_mcp(),
+        scripts: ss_server::ScriptHost { script_bus: Arc::new(script_tx), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
         kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        addresses: Arc::new(ss_server::address::AddressResolver::new(
-            Arc::clone(&devices),
-            Arc::new(ss_server::ssh::SshManager::empty()),
-            meta_tx,
-            "inst-ssh-ws".into(),
-        )),
-        devices,
-        ssh: Arc::clone(&ssh),
-        instance_id: "inst-ssh-ws".into(),
     };
     let app = create_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -664,28 +666,30 @@ async fn instance_rows_visible_in_list() {
     let ssh = Arc::new(SshManager::empty());
     ssh.update_registry(vec![record("hlist", "192.0.2.50", 22)]);
     let state = AppState {
+        connections: Default::default(),
+        runtime: device_runtime::DeviceRuntime {
+            storage: None,
+            manager: manager.clone(),
+            event_bus,
+            meta_bus: Arc::new(meta_tx.clone()),
+            devices: devices.clone(),
+            ssh: Arc::clone(&ssh),
+            addresses: Arc::new(ss_server::address::AddressResolver::new(
+                devices.clone(),
+                Arc::clone(&ssh) as Arc<SshManager>,
+                meta_tx,
+                "inst-ssh-list".into(),
+            )),
+            instance_id: "inst-ssh-list".into(),
+        },
         access: Default::default(),
         port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory(
             "test-server",
         )),
         mcp_extensions: Vec::new(),
-        manager: manager.clone(),
-        event_bus,
-        meta_bus: Arc::new(meta_tx.clone()),
-        script_bus: Arc::new(tokio::sync::broadcast::channel(16).0),
-        enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        mcp: ss_server::studio_mcp(),
+        scripts: ss_server::ScriptHost { script_bus: Arc::new(tokio::sync::broadcast::channel(16).0), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
         kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        addresses: Arc::new(ss_server::address::AddressResolver::new(
-            devices.clone(),
-            Arc::clone(&ssh) as Arc<SshManager>,
-            meta_tx,
-            "inst-ssh-list".into(),
-        )),
-        devices,
-        ssh: Arc::clone(&ssh),
-        instance_id: "inst-ssh-list".into(),
     };
     // open 两个实例(shell + shell@2)——占有权进 manager 快照。session 留到结尾
     // release:port_task 读线程是 spawn_blocking 死循环,不 release 则 runtime drop

@@ -71,6 +71,7 @@ fn main() {
         .init();
 
     let args = Args::parse();
+    ss_server::config::studio().and_then(|s| s.install_host()).expect("初始化配置目录失败");
     #[cfg(target_os = "linux")]
     if args.check_update || args.update || args.auto_update {
         use ss_appimage_updater::Mode;
@@ -211,7 +212,7 @@ async fn save_settings(
     settings: Settings,
 ) -> Result<(), String> {
     ss_server::settings::save(&settings)?;
-    state.enable_scripting.store(
+    state.scripts.enable_scripting.store(
         settings.enable_scripting,
         std::sync::atomic::Ordering::Relaxed,
     );
@@ -236,7 +237,7 @@ async fn apply_settings(
     supervisor: tauri::State<'_, Arc<ServiceSupervisor>>,
 ) -> Result<(), String> {
     ss_server::settings::save(&settings)?;
-    state.enable_scripting.store(
+    state.scripts.enable_scripting.store(
         settings.enable_scripting,
         std::sync::atomic::Ordering::Relaxed,
     );
@@ -275,7 +276,7 @@ async fn save_macros(
     macros: std::collections::BTreeMap<String, ss_core::Macro>,
 ) -> Result<(), String> {
     ss_server::macros_store::save(&macros)?;
-    let _ = state.script_bus.send(());
+    let _ = state.scripts.script_bus.send(());
     Ok(())
 }
 
@@ -295,7 +296,7 @@ async fn library_patch(
 ) -> Result<ss_server::libraries::Snapshot, String> {
     let result = ss_server::libraries::patch(kind, &changes, &state.instance_id)?;
     if !changes.is_empty() {
-        let _ = state.script_bus.send(());
+        let _ = state.scripts.script_bus.send(());
     }
     Ok(result)
 }
@@ -314,8 +315,9 @@ fn save_device_links(window: tauri::WebviewWindow, devices: Vec<ss_server::devic
 
 /// 加载远程设备列表（配置目录 remotes.json）。桌面端持久化，跟着机器走。
 #[tauri::command]
-async fn load_remotes() -> Result<Vec<ss_core::RemoteDevice>, String> {
-    Ok(ss_server::remotes_store::load())
+async fn load_remotes(state: tauri::State<'_, AppState>) -> Result<Vec<ss_core::RemoteDevice>, String> {
+    let storage = state.storage.as_ref().ok_or("无法定位配置目录")?;
+    Ok(ss_server::remotes_store::load_at(storage.root()))
 }
 
 /// 保存远程设备列表到 remotes.json。落盘后同步设备连接池(新增即建连,删除即断连)。
@@ -324,9 +326,9 @@ async fn save_remotes(
     state: tauri::State<'_, AppState>,
     remotes: Vec<ss_core::RemoteDevice>,
 ) -> Result<(), String> {
-    ss_server::remotes_store::save(&remotes)?;
-    state.devices.update_registry(&remotes);
-    state.devices.start(); // 首次保存设备时拉起(幂等)
+    let storage = state.storage.as_ref().ok_or("无法定位配置目录")?;
+    ss_server::remotes_store::save_at(storage.root(), &remotes)?;
+    state.refresh_remotes(&remotes); // 首次保存设备时拉起(幂等)
     Ok(())
 }
 
@@ -372,7 +374,7 @@ async fn save_scripts(
     scripts: std::collections::BTreeMap<String, ss_core::Script>,
 ) -> Result<(), String> {
     ss_server::scripts_store::save(&scripts)?;
-    let _ = state.script_bus.send(());
+    let _ = state.scripts.script_bus.send(());
     Ok(())
 }
 
@@ -490,7 +492,7 @@ async fn open_port_stream(
     // 否则 channel 注册键与 manager 解析后的 map 键分叉,事件路由丢失。
     let port = ss_core::normalize_port_key(&port);
     channels.register(&label, &port, on_event);
-    match state.manager.acquire(port.clone(), config, session).await {
+    match state.runtime.acquire(port.clone(), config, session).await {
         Ok(result) => Ok(result),
         Err(e) => {
             channels.remove_port(&label, &port);
@@ -531,7 +533,7 @@ async fn close_port_stream(
     let session = sessions.get_or_create(window.label());
     let port = ss_core::normalize_port_key(&port); // 与 open_port_stream 的注册键同形态
     let outcome = state
-        .manager
+        .runtime
         .release(&port, session)
         .await
         .map_err(|e| e.to_string())?;
@@ -603,12 +605,14 @@ async fn device_online_binding(
 
 #[tauri::command]
 async fn device_neighbor_lookup(
+    state: tauri::State<'_, AppState>,
     window: tauri::WebviewWindow,
     mac: Option<String>,
     peer: Option<std::net::Ipv4Addr>,
 ) -> Result<ss_server::discovery::Lookup, String> {
     require_access_admin(&window)?;
-    tokio::task::spawn_blocking(move || ss_server::discovery::query(mac.as_deref(), peer))
+    let scanner = state.ssh.recovery().scanner().clone();
+    tokio::task::spawn_blocking(move || scanner.query(mac.as_deref(), peer))
         .await.map_err(|e| e.to_string())?
 }
 
@@ -616,6 +620,7 @@ async fn device_neighbor_lookup(
 /// 扫描本体阻塞（发探测 + 等应答约 10 秒），放 spawn_blocking；同时只允许一个扫描。
 #[tauri::command]
 async fn device_neighbor_scan(
+    state: tauri::State<'_, AppState>,
     window: tauri::WebviewWindow,
     mac: String,
     preview: Vec<ss_server::discovery::Scope>,
@@ -623,8 +628,9 @@ async fn device_neighbor_scan(
     on_progress: tauri::ipc::Channel<ss_server::discovery::Progress>,
 ) -> Result<ss_server::discovery::Scan, String> {
     require_access_admin(&window)?;
+    let scanner = state.ssh.recovery().scanner().clone();
     tokio::task::spawn_blocking(move || {
-        ss_server::discovery::scan(&mac, &preview, selected, &|progress| {
+        scanner.scan(&mac, &preview, selected, &|progress| {
             let _ = on_progress.send(progress);
         })
     })
@@ -634,8 +640,8 @@ async fn device_neighbor_scan(
 
 /// 取消进行中的主动扫描（幂等；面板关闭、绑定或目标变化时调用）。
 #[tauri::command]
-fn device_neighbor_scan_cancel() {
-    ss_server::discovery::cancel_scan();
+fn device_neighbor_scan_cancel(state: tauri::State<'_, AppState>) {
+    state.ssh.recovery().scanner().cancel_scan();
 }
 
 /// 主动扫描前展示的本机网络范围（哪些网段会被扫描、哪些被跳过及原因）。
@@ -1059,7 +1065,7 @@ async fn run_macro(
     // 注册停止信号(复用 script_runs 表,owner=Window):关窗时一并 abort 防 orphan;stop_macro set flag 退出。
     // paused 为占位 flag:宏不感知暂停(pause/resume 对宏 run_id 是 no-op,kind 区分后 warn)。
     let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    state.script_runs.lock().unwrap().insert(
+    state.scripts.script_runs.lock().unwrap().insert(
         run_id.clone(),
         ss_server::ScriptRun {
             abort: abort.clone(),
@@ -1068,7 +1074,7 @@ async fn run_macro(
             kind: ss_server::ScriptKind::Macro,
         },
     );
-    let script_runs = state.script_runs.clone();
+    let script_runs = state.scripts.script_runs.clone();
     let run_id_for_cleanup = run_id.clone();
     tokio::spawn(async move {
         let result = ss_core::run_macro(&port, &r#macro, &manager, abort).await;
@@ -1109,7 +1115,7 @@ async fn run_script(
     // sleep 分段轮询退出;pause/resume_script set/clear paused → 字节码边界冻结/继续。
     let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    state.script_runs.lock().unwrap().insert(
+    state.scripts.script_runs.lock().unwrap().insert(
         run_id.clone(),
         ss_server::ScriptRun {
             abort: abort.clone(),
@@ -1118,7 +1124,7 @@ async fn run_script(
             kind: ss_server::ScriptKind::Script,
         },
     );
-    let script_runs = state.script_runs.clone();
+    let script_runs = state.scripts.script_runs.clone();
     let run_id_for_cleanup = run_id.clone();
     // 通知判定要拿到发起窗口的可见态：窗口隐藏(驻留托盘)/最小化时推系统通知，
     // 可见时运行卡已展示结果、不再打扰。win 与 app 一起 move 进 spawn。
@@ -1183,7 +1189,7 @@ async fn run_script(
 #[tauri::command]
 async fn stop_script(state: tauri::State<'_, AppState>, run_id: String) -> Result<(), String> {
     let flag = state
-        .script_runs
+        .scripts.script_runs
         .lock()
         .unwrap()
         .get(&run_id)
@@ -1201,7 +1207,7 @@ async fn stop_script(state: tauri::State<'_, AppState>, run_id: String) -> Resul
 #[tauri::command]
 async fn pause_script(state: tauri::State<'_, AppState>, run_id: String) -> Result<(), String> {
     let run = state
-        .script_runs
+        .scripts.script_runs
         .lock()
         .unwrap()
         .get(&run_id)
@@ -1222,7 +1228,7 @@ async fn pause_script(state: tauri::State<'_, AppState>, run_id: String) -> Resu
 #[tauri::command]
 async fn resume_script(state: tauri::State<'_, AppState>, run_id: String) -> Result<(), String> {
     let run = state
-        .script_runs
+        .scripts.script_runs
         .lock()
         .unwrap()
         .get(&run_id)
@@ -1243,7 +1249,7 @@ async fn resume_script(state: tauri::State<'_, AppState>, run_id: String) -> Res
 #[tauri::command]
 async fn stop_macro(state: tauri::State<'_, AppState>, run_id: String) -> Result<(), String> {
     let flag = state
-        .script_runs
+        .scripts.script_runs
         .lock()
         .unwrap()
         .get(&run_id)
@@ -1423,7 +1429,7 @@ fn run_headless() -> anyhow::Result<()> {
             .map_err(anyhow::Error::msg)?;
         tracing::info!("headless 运行中，Ctrl+C 退出");
         shutdown_signal().await;
-        supervisor.stop().await;
+        supervisor.shutdown().await.map_err(anyhow::Error::msg)?;
         tracing::info!("已关闭");
         Ok::<(), anyhow::Error>(())
     })
@@ -1482,7 +1488,7 @@ fn run_gui() {
                     // app 还有效时做;spawn 只负责 release_all(异步)。
                     if let Some(st) = app.try_state::<AppState>() {
                         let orphan_aborts: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> = st
-                            .script_runs
+                            .scripts.script_runs
                             .lock()
                             .unwrap()
                             .iter()
@@ -1564,7 +1570,7 @@ fn run_gui() {
             tray::setup(app.handle());
 
             // 本地模式数据流：原始事件 → per-(window,port) channel 字节直传（A/B：跳过合批测延迟）
-            spawn_event_emitter(app.handle().clone(), state.event_bus.clone(), state.meta_bus.clone(), state.script_bus.clone(), state.devices.clone(), state.port_groups.clone(), state.ssh.recovery().clone());
+            spawn_event_emitter(app.handle().clone(), state.event_bus.clone(), state.meta_bus.clone(), state.scripts.script_bus.clone(), state.devices.clone(), state.port_groups.clone(), state.ssh.recovery().clone());
 
             // 启动初始服务（异步，不阻塞 setup）。成功/失败都 emit 给前端，
             // 失败时（端口被占用等）界面出持久横幅，避免“服务没起来用户不知道”。
@@ -1672,6 +1678,13 @@ fn run_gui() {
         .build(tauri::generate_context!())
         .expect("Tauri 应用启动失败")
         .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(service) = app.try_state::<Arc<ServiceSupervisor>>() {
+                    if let Err(error) = tauri::async_runtime::block_on(service.shutdown()) {
+                        tracing::error!("{error}");
+                    }
+                }
+            }
             // macOS：Dock 图标点击（applicationShouldHandleReopen）在窗口隐藏(驻留托盘)时
             // 带回主窗口。Reopen 变体仅 macOS 存在，其余平台此闭包无待处理事件。
             #[cfg(target_os = "macos")]

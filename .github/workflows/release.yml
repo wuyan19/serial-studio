@@ -27,20 +27,14 @@ jobs:
           # mac 必须带 app 目标:macOS 更新产物(.app.tar.gz+.sig)由 app bundle 派生,
           # 只打 dmg 会被 bundler 警告 "no updater-enabled targets" → latest.json 缺 darwin 键,
           # mac 端检查更新报 fallback platforms not found(0.7.0/0.8.0 均栽此)。
-          # cache: rust-cache 的缓存键材料——不能用 args(含 "app,dmg" 逗号,GitHub
-          # cache key 不许逗号,校验失败会静默放弃缓存,mac 两次全量编译的根因)。
           - platform: macos-latest
             args: "--target aarch64-apple-darwin --bundles app,dmg"
-            cache: macos-aarch64
           - platform: macos-latest
             args: "--target x86_64-apple-darwin --bundles app,dmg"
-            cache: macos-x64
           - platform: ubuntu-22.04
             args: "--bundles appimage" # deb 不支持自动更新 → 改 AppImage
-            cache: ubuntu-appimage
           - platform: windows-latest
             args: ""
-            cache: windows
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -58,10 +52,41 @@ jobs:
         with:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
         with:
-          key: release-${{ matrix.cache }}
+          python-version: '3.12'
+      - name: Read pinned DeviceCore revision
+        id: pin
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          with open('Cargo.toml', 'rb') as manifest:
+              deps = tomllib.load(manifest)['workspace']['dependencies']
+          revisions = {deps[name]['rev'] for name in ('ss-core', 'ss-device', 'ss-credentials', 'device-runtime', 'device-service')}
+          rev, = revisions
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('rev=' + rev, file=output)
+          PY
+      - uses: actions/checkout@v5
+        with:
+          repository: wuyan19/device-core
+          ref: ${{ steps.pin.outputs.rev }}
+          path: .device-core
+          ssh-key: ${{ secrets.DEVICE_CORE_READ_KEY }}
+          persist-credentials: false
+      - name: Resolve the locked Git dependency from the private checkout
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, pathlib
+          url = pathlib.Path('.device-core').resolve().as_uri()
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print('CARGO_NET_GIT_FETCH_WITH_CLI=true', file=env)
+              print('GIT_CONFIG_COUNT=1', file=env)
+              print(f'GIT_CONFIG_KEY_0=url.{url}.insteadOf', file=env)
+              print('GIT_CONFIG_VALUE_0=https://github.com/wuyan19/device-core.git', file=env)
+          PY
 
       - name: Install dependencies (Linux)
         if: matrix.platform == 'ubuntu-22.04'
@@ -123,19 +148,7 @@ jobs:
       - name: Cross-compile static binaries (4 targets)
         env:
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-        run: |
-          set -e
-          mkdir -p dist
-          # 版本编译期注入(tag):板上 ./ss-board-bridge --version 可查;本地源码编译缺省 "dev"。
-          # 资产文件名带版本:传到板上后多版本共存可辨。
-          for t in x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf riscv64-linux-musl; do
-            arch=${t%%-*}; [ "$arch" = arm ] && arch=armv7
-            zig cc -target "$t" -O2 -static -s -DBRIDGE_VERSION="\"$TAG\"" \
-              -o "dist/ss-board-bridge-$TAG-$arch" examples/ss-board-bridge.c
-          done
-          # mips/mipsel 暂缺:zig 0.13 无 mips 的 musl libc("unable to provide libc"),
-          # 路由器用户按 docs/device-protocol.md 源码编译(musl-gcc 一条命令);升级 zig 后重评。
-          ls -la dist
+        run: python3 .github/scripts/bridge_rehearsal.py "$TAG"
 
       - name: Protocol smoke test (x86_64 binary, PTY as serial)
         env:
@@ -148,7 +161,7 @@ jobs:
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -e
-          ( cd dist && sha256sum ss-board-bridge-* > ../ss-board-bridge.sha256 )
+          ( cd dist && sha256sum -c ../ss-board-bridge.sha256 )
           gh release upload "$TAG" dist/ss-board-bridge-* ss-board-bridge.sha256 --clobber
 
   # tauri-action 生成的 latest.json 有两类下载地址问题:
@@ -165,42 +178,15 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Emit direct + mirror updater manifests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -e
-          # 本 job 无 checkout,gh release 必须显式 -R 指仓库(否则回退 git 探测报 not a git repository)
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern latest.json --output latest.json
-          python3 - <<'PY'
-          import json, subprocess, os, copy
-          tag, repo = os.environ["TAG"], os.environ["GITHUB_REPOSITORY"]
-          d = json.load(open("latest.json"))
-          # asset id → 文件名(api 端点 url 无文件名,经 release 资产清单反查)。
-          # 注意必须走 releases 列表 + select:releases/tags/{tag} 端点不返回 draft,
-          # 而本 job 运行时 release 尚为草稿
-          out = subprocess.check_output(
-              ["gh", "api", f"repos/{repo}/releases", "--paginate", "--jq",
-               f'.[] | select(.tag_name=="{tag}") | .assets[] | "\\(.id) \\(.name)"']
-          ).decode()
-          assets = dict(line.split(" ", 1) for line in out.splitlines())
-          prefix = "https://ghproxy.net/"
-          for k, v in d["platforms"].items():
-              u = v["url"]
-              if "/assets/" in u:  # api.github.com 资产端点 → 该 tag 的 releases/download 直链
-                  aid = u.rsplit("/", 1)[-1]
-                  if aid not in assets:
-                      raise SystemExit(f"asset id {aid} 在 release 中无对应文件")
-                  u = f"https://github.com/{repo}/releases/download/{tag}/{assets[aid]}"
-              v["url"] = u  # latest.json 恒为 github 直连(重复执行幂等)
-          m = copy.deepcopy(d)
-          for k, v in m["platforms"].items():
-              if not v["url"].startswith(prefix):
-                  v["url"] = prefix + v["url"]
-          json.dump(d, open("latest.json", "w"), indent=2, ensure_ascii=False)
-          json.dump(m, open("latest-mirror.json", "w"), indent=2, ensure_ascii=False)
-          print("latest.json(直连):", {k: v["url"].rsplit('/', 1)[-1] for k, v in d["platforms"].items()})
-          print("latest-mirror.json(镜像):", {k: v["url"].rsplit('/', 1)[-1] for k, v in m["platforms"].items()})
-          PY
+          python3 .github/scripts/updater_manifests.py
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" latest.json latest-mirror.json --clobber

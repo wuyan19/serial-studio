@@ -1,32 +1,48 @@
 name: CI
-
-# push(main)/PR 的测试验证——release.yml 只构建不测试,此前任何提交的
-# cargo test 从未被 CI 跑过(v0.21.0 发版时才发现两个 Windows 环境失败
-# 已潜伏多版)。本工作流补上这层:含 windows 矩阵(唯一曾暴露问题的平台)。
-# 包括独立的 AppImage 更新测试。tauri-app 依赖桌面环境,
-# 由 release 构建覆盖,不进测试矩阵。
-# 前端须先构建:ss-server 的 rust-embed 在编译期要求 ui/dist 存在
-# (本机因历史构建产物一直能跑,CI 全新 checkout 没有 → 首跑即栽)。
 on:
   push:
-    branches: [main]
+    branches: [main, split/phase-6]
   pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
 
 jobs:
-  discovery-macos:
-    runs-on: macos-latest
+  access:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/split/phase-6'
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.key.outputs.configured }}
+    steps:
+      - id: key
+        env:
+          CONFIGURED: ${{ secrets.DEVICE_CORE_READ_KEY != '' }}
+        run: |
+          echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
+          if [ "$CONFIGURED" != true ]; then
+            echo "::warning::No DeviceCore read key. Backend and packaging checks are skipped."
+          fi
+
+  frontend:
+    needs: access
+    if: always() && needs.access.outputs.configured != 'true'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-      - name: Test device discovery on macOS
-        run: cargo test --locked -p ss-device --lib discovery
-      # 系统凭据库的真实往返(钥匙串):macOS 后端在 Windows 开发机上只能 type-check,
-      # 这是唯一会真正执行它的地方。
-      - name: Test credential vault on macOS
-        run: cargo test --locked -p ss-credentials
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - working-directory: ui
+        run: |
+          npm ci
+          npm run build
+          npm test
 
   test:
+    needs: access
+    if: needs.access.outputs.configured == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +50,44 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Read pinned DeviceCore revision
+        id: pin
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          with open('Cargo.toml', 'rb') as manifest:
+              deps = tomllib.load(manifest)['workspace']['dependencies']
+          revisions = {deps[name]['rev'] for name in ('ss-core', 'ss-device', 'ss-credentials', 'device-runtime', 'device-service')}
+          rev, = revisions
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('rev=' + rev, file=output)
+          PY
+      - uses: actions/checkout@v5
+        with:
+          repository: wuyan19/device-core
+          ref: ${{ steps.pin.outputs.rev }}
+          path: .device-core
+          ssh-key: ${{ secrets.DEVICE_CORE_READ_KEY }}
+          persist-credentials: false
+      - name: Resolve the locked Git dependency from the private checkout
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, pathlib
+          url = pathlib.Path('.device-core').resolve().as_uri()
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print('CARGO_NET_GIT_FETCH_WITH_CLI=true', file=env)
+              print('GIT_CONFIG_COUNT=1', file=env)
+              print(f'GIT_CONFIG_KEY_0=url.{url}.insteadOf', file=env)
+              print('GIT_CONFIG_VALUE_0=https://github.com/wuyan19/device-core.git', file=env)
+          PY
+
 
       - name: Setup Node
         uses: actions/setup-node@v5
@@ -45,11 +99,6 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          key: ci-${{ matrix.os }}
-
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config gnome-keyring dbus-daemon libsecret-tools
@@ -59,11 +108,22 @@ jobs:
         run: |
           npm ci
           npm run build
+          npm test
+
+      - name: Verify protocol and headless contracts
+        run: |
+          node .device-core/tests/split/protocol/check.mjs ui
+          cargo build --locked -p ss-server
+          node tests/baseline/check.mjs
+
+      - name: Compile desktop
+        if: runner.os == 'Windows'
+        run: cargo check --locked -p ss-tauri
 
       - name: Run tests
         shell: bash
         run: |
-          tests=(cargo test --locked -p ss-core -p ss-server -p ss-device -p ss-appimage-updater -p ss-credentials --no-fail-fast)
+          tests=(cargo test --locked -p ss-server -p ss-appimage-updater --no-fail-fast)
           if [[ "$RUNNER_OS" == Linux ]]; then
             # Use a disposable keyring and verify Secret Service before running vault tests.
             export XDG_DATA_HOME="$(mktemp -d)"

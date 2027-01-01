@@ -14,12 +14,12 @@ name = "ss-server"
 path = "src/main.rs"
 
 [dependencies]
-ss-credentials.workspace = true
+device-service.workspace = true
+device-runtime.workspace = true
 ss-core = { workspace = true }
 ss-device = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
-rmcp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
@@ -27,23 +27,22 @@ tracing-subscriber = { workspace = true }
 clap = { workspace = true }
 bytes = { workspace = true }
 anyhow = { workspace = true }
-hex = { workspace = true }
 dirs = "6"
-chrono = { workspace = true }
 uuid = { version = "1.24", features = ["v4"] }
-futures-util = "0.3"
-tokio-tungstenite = "0.21"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-native-certs = "0.8"
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "service"] }
 rust-embed = "8"
 mime_guess = "2"
-russh = { version = "0.64.1", default-features = false, features = ["ring", "flate2", "rsa"] }
-
-zeroize = "1"
 
 [dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+zeroize = "1"
+russh = { version = "0.64.1", default-features = false, features = ["ring", "flate2", "rsa"] }
+tokio-tungstenite = "0.21"
+futures-util = "0.3"
+hex = { workspace = true }
+ss-credentials.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rand = { version = "0.10", features = ["thread_rng"] }
 # ssh files 的 unix 专属集成测试（tests/ssh_files_fallback.rs，#![cfg(unix)]）需要

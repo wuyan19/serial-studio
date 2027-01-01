@@ -65,32 +65,34 @@ async fn boot() -> (String, Arc<SerialManager>, AppState) {
     ));
     devices.bind(Arc::downgrade(&devices));
     let state = AppState {
+        connections: Default::default(),
+        runtime: device_runtime::DeviceRuntime {
+            storage: None,
+            manager: manager.clone(),
+            event_bus,
+            meta_bus: Arc::new(meta_tx.clone()),
+            devices: devices.clone(),
+            ssh: Arc::new(ss_server::ssh::SshManager::empty()),
+            addresses: Arc::new(ss_server::address::AddressResolver::new(
+                Arc::new(ss_server::device::DeviceClientManager::empty(
+                    meta_tx.clone(),
+                    "inst-ws-session",
+                )),
+                Arc::new(ss_server::ssh::SshManager::empty()),
+                meta_tx,
+                "inst-ws-session".into(),
+            )),
+            instance_id: "inst-ws-session".into(),
+        },
         access: Default::default(),
         port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory(
             "test-server",
         )),
         mcp_extensions: Vec::new(),
-        manager: manager.clone(),
-        event_bus,
-        meta_bus: Arc::new(meta_tx.clone()),
-        script_bus: Arc::new(script_tx),
-        enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        mcp: ss_server::studio_mcp(),
+        scripts: ss_server::ScriptHost { script_bus: Arc::new(script_tx), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
         kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        devices,
-        ssh: Arc::new(ss_server::ssh::SshManager::empty()),
         // 寻址解析(manager 未注入 resolver,此实例仅占位;MCP 直查路径才用)
-        addresses: Arc::new(ss_server::address::AddressResolver::new(
-            Arc::new(ss_server::device::DeviceClientManager::empty(
-                meta_tx.clone(),
-                "inst-ws-session",
-            )),
-            Arc::new(ss_server::ssh::SshManager::empty()),
-            meta_tx,
-            "inst-ws-session".into(),
-        )),
-        instance_id: "inst-ws-session".into(),
     };
     let app = create_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -378,23 +380,25 @@ async fn open_by_alias_resolves_via_injected_resolver() {
         addresses.key_resolver_fn(),
     ));
     let state = AppState {
+        connections: Default::default(),
+        runtime: device_runtime::DeviceRuntime {
+            storage: None,
+            manager: manager.clone(),
+            event_bus,
+            meta_bus: Arc::new(meta_tx.clone()),
+            devices: devices.clone(),
+            ssh: Arc::new(ss_server::ssh::SshManager::empty()),
+            addresses,
+            instance_id: "inst-ws-alias".into(),
+        },
         access: Default::default(),
         port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory(
             "test-server",
         )),
         mcp_extensions: Vec::new(),
-        manager: manager.clone(),
-        event_bus,
-        meta_bus: Arc::new(meta_tx.clone()),
-        script_bus: Arc::new(script_tx),
-        enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        mcp: ss_server::studio_mcp(),
+        scripts: ss_server::ScriptHost { script_bus: Arc::new(script_tx), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
         kickers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        script_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        addresses,
-        devices,
-        ssh: Arc::new(ss_server::ssh::SshManager::empty()),
-        instance_id: "inst-ws-alias".into(),
     };
     let app = create_router(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -293,15 +293,15 @@ async fn global_credentials_local_remote_ssh_matrix() {
     let _cleanup = Cleanup(dir.clone());
     let mut local = ss_server::create_state();
     let fake = Fake::default();
-    local.manager = Arc::new(SerialManager::new(
+    local.runtime.manager = Arc::new(SerialManager::new(
         local.event_bus.clone(),
         Arc::new(fake.clone()),
     ));
     let hub = ss_server::create_state();
     let mut peer = ss_server::create_state();
-    peer.instance_id = "relay".into();
+    peer.runtime.instance_id = "relay".into();
     let serial = Fake::default();
-    peer.manager = Arc::new(SerialManager::new(
+    peer.runtime.manager = Arc::new(SerialManager::new(
         peer.event_bus.clone(),
         Arc::new(serial.clone()),
     ));
@@ -500,6 +500,7 @@ async fn global_credentials_local_remote_ssh_matrix() {
                 "cancelled"
             );
             assert_eq!(fake.writes.lock().unwrap().len(), 3);
+            grant_ownership::check(state.clone(),false).await;
             unverified_http(state, &secrets).await;
             clean(&public_bytes(&mut events));
         }
@@ -521,7 +522,7 @@ async fn global_credentials_local_remote_ssh_matrix() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut plain = peer.clone();
-    plain.instance_id = "legacy".into();
+    plain.runtime.instance_id = "legacy".into();
     tokio::spawn(async move {
         let _ = axum::serve(listener, ss_server::create_router(plain)).await;
     });
@@ -757,3 +758,6 @@ async fn unverified_http(state: &AppState, secrets: &[String]) {
     policy(false, false);
     server.abort();
 }
+
+#[path = "common/grant_ownership.rs"]
+mod grant_ownership;

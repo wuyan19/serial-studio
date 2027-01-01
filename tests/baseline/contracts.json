@@ -1,0 +1,57 @@
+{
+  "ss": {
+    "ws": {
+      "pong": {
+        "type": "pong"
+      },
+      "version": {
+        "type": "version",
+        "version": "0.26.2",
+        "enable_scripting": false,
+        "binary_write_v1": true,
+        "instance_id": "fixture-ss-server"
+      }
+    },
+    "portsStatus": 200,
+    "mcp": {
+      "server": {
+        "name": "serial-studio",
+        "version": "0.26.2"
+      },
+      "protocol": "2024-11-05",
+      "tools": [
+        "auth_actions",
+        "auth_run",
+        "auth_status",
+        "credential_cancel",
+        "credential_list",
+        "credential_request",
+        "credential_status",
+        "port_close",
+        "port_open",
+        "serial_clear",
+        "serial_get_script",
+        "serial_grep",
+        "serial_list",
+        "serial_read",
+        "serial_save_script",
+        "serial_script",
+        "serial_send"
+      ],
+      "prompts": [
+        "serial_script_guide",
+        "serial_usage_guide"
+      ],
+      "name": "serial_get_script",
+      "call": {
+        "content": [
+          {
+            "type": "text",
+            "text": "[]"
+          }
+        ]
+      },
+      "deleteStatus": 202
+    }
+  }
+}

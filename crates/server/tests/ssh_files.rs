@@ -23,25 +23,27 @@ use ss_server::ssh::files::{execute, release_owner, FileOperation, FileResult};
         ));
         let ssh = Arc::new(ss_server::ssh::SshManager::empty());
         ss_server::AppState {
+            connections: Default::default(),
+            runtime: device_runtime::DeviceRuntime {
+                storage: None,
+                manager,
+                event_bus,
+                meta_bus: Arc::new(meta.clone()),
+                devices: devices.clone(),
+                ssh: ssh.clone(),
+                addresses: Arc::new(ss_server::address::AddressResolver::new(
+                    devices.clone(),
+                    ssh.clone(),
+                    meta,
+                    "files-test".into(),
+                )),
+                instance_id: "files-test".into(),
+            },
             access: Default::default(),
             port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory("files-test")),
-            manager,
-            event_bus,
-            meta_bus: Arc::new(meta.clone()),
-            script_bus: Arc::new(scripts),
-            enable_scripting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            mcp: ss_server::studio_mcp(),
+            scripts: ss_server::ScriptHost { script_bus: Arc::new(scripts), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
             kickers: Default::default(),
-            script_runs: Default::default(),
-            addresses: Arc::new(ss_server::address::AddressResolver::new(
-                devices.clone(),
-                ssh.clone(),
-                meta,
-                "files-test".into(),
-            )),
-            devices,
-            ssh,
-            instance_id: "files-test".into(),
             mcp_extensions: Vec::new(),
         }
     }

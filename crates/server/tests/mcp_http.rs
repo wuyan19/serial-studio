@@ -65,22 +65,24 @@ async fn server() -> (SocketAddr, AppState) {
         "mcp-http-test".into(),
     ));
     let state = AppState {
+        connections: Default::default(),
+        runtime: device_runtime::DeviceRuntime {
+            storage: None,
+            manager: Arc::new(SerialManager::new(event_bus.clone(), Arc::new(NoPort))),
+            event_bus,
+            meta_bus: Arc::new(meta),
+            devices: devices.clone(),
+            ssh,
+            addresses,
+            instance_id: "mcp-http-test".into(),
+        },
         access: Default::default(),
         port_groups: Arc::new(ss_server::port_groups::PortGroupsStore::memory(
             "mcp-http-test",
         )),
-        manager: Arc::new(SerialManager::new(event_bus.clone(), Arc::new(NoPort))),
-        event_bus,
-        meta_bus: Arc::new(meta),
-        script_bus: Arc::new(scripts),
-        enable_scripting: Default::default(),
-        script_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        mcp: ss_server::studio_mcp(),
+        scripts: ss_server::ScriptHost { script_bus: Arc::new(scripts), ..ss_server::ScriptHost::new(false,4,|_,_|None) },
         kickers: Default::default(),
-        script_runs: Default::default(),
-        devices,
-        ssh,
-        addresses,
-        instance_id: "mcp-http-test".into(),
         mcp_extensions: Vec::new(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -112,7 +114,7 @@ async fn check_session_cleanup(delete: bool) {
         Some(2),
         "{result}"
     );
-    assert!(ss_server::mcp::mcp_session_of(&token).is_some());
+    assert!(state.mcp.session_of(&token).is_some());
 
     if delete {
         let (status, _, _) = request_mcp("DELETE", addr, &headers, "").await;
@@ -129,7 +131,7 @@ async fn check_session_cleanup(delete: bool) {
     })
     .await
     .expect("会话结束应释放自己的持有");
-    assert!(ss_server::mcp::mcp_session_of(&token).is_none());
+    assert!(state.mcp.session_of(&token).is_none());
     state.manager.release_all(other).await;
     assert!(!state.manager.is_open("COM7").await);
 }

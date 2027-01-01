@@ -1,3 +1,0 @@
-# Keep root-level Tauri discovery on Serial Studio. Run devicerack from its own crate.
-/crates/devicerack-tauri/
-/ui-rack/
