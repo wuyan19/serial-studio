@@ -23,7 +23,7 @@ repetitive exchanges as macros, and label ports with device aliases.
 
 ---
 
-> This candidate requires read access to private wuyan19/device-core. Configure Git authentication and set CARGO_NET_GIT_FETCH_WITH_CLI=true. DeviceRack is maintained separately.
+> This project shares [DeviceCore](https://github.com/wuyan19/device-core) with [DeviceRack](https://github.com/wuyan19/devicerack). Cargo fetches the pinned revision automatically.
 
 ---
 

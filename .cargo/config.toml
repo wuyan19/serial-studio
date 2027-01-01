@@ -1,3 +1,0 @@
-[net]
-# Use the developer’s Git credential helper for the private dependency.
-git-fetch-with-cli = true

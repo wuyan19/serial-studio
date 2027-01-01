@@ -20,7 +20,7 @@ SSH 登录远端 Linux、或把开发板经远程设备协议级联进来，后�
 
 ---
 
-> 本候选分支依赖私有 DeviceCore。构建前需获得 wuyan19/device-core 读取权限，配置 Git 登录并设置 CARGO_NET_GIT_FETCH_WITH_CLI=true。DeviceRack 已独立维护。
+> 本项目与 [DeviceRack](https://github.com/wuyan19/devicerack) 共用开源的 [DeviceCore](https://github.com/wuyan19/device-core)。Cargo 会自动拉取仓库中固定的版本。
 
 ---
 

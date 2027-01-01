@@ -52,43 +52,6 @@ jobs:
         with:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Read pinned DeviceCore revision
-        id: pin
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os, tomllib
-          with open('Cargo.toml', 'rb') as manifest:
-              deps = tomllib.load(manifest)['workspace']['dependencies']
-          revisions = {deps[name]['rev'] for name in ('ss-core', 'ss-device', 'ss-credentials', 'device-runtime', 'device-service')}
-          rev, = revisions
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print('rev=' + rev, file=output)
-          PY
-      - uses: actions/checkout@v5
-        with:
-          repository: wuyan19/device-core
-          ref: ${{ steps.pin.outputs.rev }}
-          path: .device-core
-          fetch-depth: 0
-          ssh-key: ${{ secrets.DEVICE_CORE_READ_KEY }}
-          persist-credentials: false
-      - name: Resolve the locked Git dependency from the private checkout
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os, pathlib
-          url = pathlib.Path('.device-core').resolve().as_uri()
-          with open(os.environ['GITHUB_ENV'], 'a') as env:
-              print('CARGO_NET_GIT_FETCH_WITH_CLI=true', file=env)
-              print('GIT_CONFIG_COUNT=1', file=env)
-              print(f'GIT_CONFIG_KEY_0=url.{url}.insteadOf', file=env)
-              print('GIT_CONFIG_VALUE_0=https://github.com/wuyan19/device-core.git', file=env)
-          PY
-
       - name: Install dependencies (Linux)
         if: matrix.platform == 'ubuntu-22.04'
         run: |

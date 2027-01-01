@@ -8,41 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  access:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/split/phase-6'
-    runs-on: ubuntu-latest
-    outputs:
-      configured: ${{ steps.key.outputs.configured }}
-    steps:
-      - id: key
-        env:
-          CONFIGURED: ${{ secrets.DEVICE_CORE_READ_KEY != '' }}
-        run: |
-          echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
-          if [ "$CONFIGURED" != true ]; then
-            echo "::warning::No DeviceCore read key. Backend and packaging checks are skipped."
-          fi
-
-  frontend:
-    needs: access
-    if: always() && needs.access.outputs.configured != 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - working-directory: ui
-        run: |
-          npm ci
-          npm run build
-          npm test
-
   test:
-    needs: access
-    if: needs.access.outputs.configured == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -73,22 +39,7 @@ jobs:
           repository: wuyan19/device-core
           ref: ${{ steps.pin.outputs.rev }}
           path: .device-core
-          fetch-depth: 0
-          ssh-key: ${{ secrets.DEVICE_CORE_READ_KEY }}
           persist-credentials: false
-      - name: Resolve the locked Git dependency from the private checkout
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os, pathlib
-          url = pathlib.Path('.device-core').resolve().as_uri()
-          with open(os.environ['GITHUB_ENV'], 'a') as env:
-              print('CARGO_NET_GIT_FETCH_WITH_CLI=true', file=env)
-              print('GIT_CONFIG_COUNT=1', file=env)
-              print(f'GIT_CONFIG_KEY_0=url.{url}.insteadOf', file=env)
-              print('GIT_CONFIG_VALUE_0=https://github.com/wuyan19/device-core.git', file=env)
-          PY
-
 
       - name: Setup Node
         uses: actions/setup-node@v5
