@@ -73,6 +73,7 @@ jobs:
           repository: wuyan19/device-core
           ref: ${{ steps.pin.outputs.rev }}
           path: .device-core
+          fetch-depth: 0
           ssh-key: ${{ secrets.DEVICE_CORE_READ_KEY }}
           persist-credentials: false
       - name: Resolve the locked Git dependency from the private checkout
